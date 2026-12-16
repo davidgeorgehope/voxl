@@ -1,0 +1,46 @@
+name: Windows exe
+
+# Builds voxl.exe on windows-latest with the same recipe as CI's Windows job and
+# uploads it as an artifact (upstream releases ship no prebuilt Windows binary, #125).
+on:
+  workflow_dispatch:
+  push:
+    branches: [windows-exe]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Build voxl.exe
+    runs-on: windows-latest
+    env:
+      VCPKGRS_TRIPLET: x64-windows-static-md
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}\vcpkg-cache,readwrite
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.93.0'
+      - uses: actions/cache@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-${{ runner.os }}-x264-libyuv-opus-v1
+      - name: Native libraries (vcpkg) and esbuild
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force vcpkg-cache | Out-Null
+          vcpkg install x264 libyuv opus --triplet $env:VCPKGRS_TRIPLET
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" >> $env:GITHUB_ENV
+          npm install -g esbuild
+      - name: Build
+        run: cargo build --release --locked
+      - name: Version
+        shell: pwsh
+        run: .\target\release\voxl.exe --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voxl-windows-x64
+          path: target\release\voxl.exe
+          if-no-files-found: error
