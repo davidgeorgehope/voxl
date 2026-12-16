@@ -117,7 +117,7 @@ pub fn spawn(
                     log::warn!("resize to {w}x{h} failed: {e}");
                 }
             }
-            p = match build(&cfg, &hub) {
+            p = match build_after_change(&cfg, &hub) {
                 Ok(p) => p,
                 Err(e) => {
                     log::error!("video restart failed: {e}");
@@ -168,6 +168,32 @@ fn switch_display(
     })?;
     *hub.input.lock() = Some(request.sender);
     Ok(pipeline)
+}
+
+/// Rebuilds capture after the capture loop ended (a resize, a display change).
+/// On Windows, right after a display mode change, DuplicateOutput can fail with
+/// E_ACCESSDENIED (and outputs can briefly be missing) until the change settles.
+/// Retry with backoff for up to about 5 s instead of exiting. Each attempt opens a
+/// new DXGI factory, so outputs are enumerated again.
+fn build_after_change(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let start = std::time::Instant::now();
+        let mut delay = std::time::Duration::from_millis(150);
+        loop {
+            match build(cfg, hub) {
+                Ok(p) => return Ok(p),
+                Err(e) if start.elapsed() + delay < std::time::Duration::from_secs(5) => {
+                    log::warn!("capture not ready after display change ({e}); retrying in {delay:?}");
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(std::time::Duration::from_millis(1000));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    build(cfg, hub)
 }
 
 fn build(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, String> {
