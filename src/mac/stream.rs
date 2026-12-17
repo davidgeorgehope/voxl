@@ -13,7 +13,7 @@ use objc2_screen_capture_kit::{
     SCStreamDelegate, SCStreamOutput, SCStreamOutputType,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
 pub use objc2_screen_capture_kit::SCStreamOutputType as OutputType;
@@ -71,28 +71,100 @@ pub struct Stream {
     pub stopped: Arc<AtomicBool>,
 }
 
-fn shareable_display(id: u32) -> Result<Retained<SCDisplay>, String> {
-    let (tx, rx) = mpsc::channel::<Result<SendBox<Retained<SCDisplay>>, String>>();
-    let block = block2::RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
-        let r = match unsafe { Retained::retain(content) } {
-            Some(c) => unsafe { c.displays() }
-                .iter()
-                .find(|d| unsafe { d.displayID() } == id)
-                .map(SendBox)
-                .ok_or_else(|| format!("display {id} is not available for capture")),
-            None => Err(unsafe { err.as_ref() }
-                .map(|e| e.localizedDescription().to_string())
-                .unwrap_or_else(|| "no shareable content".into())),
-        };
-        let _ = tx.send(r);
-    });
-    unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&block) };
-    match rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(r) => r.map(|b| b.0).map_err(|e| {
-            format!("{e} (is Screen Recording allowed in System Settings > Privacy & Security?)")
-        }),
-        Err(_) => Err("timed out listing displays".into()),
+/// How long one wait on a ScreenCaptureKit reply lasts before voxl says it is waiting.
+const REPLY_WAIT: Duration = Duration::from_secs(10);
+
+/// A ScreenCaptureKit reply channel plus the completion block that sends to it. The
+/// block is kept alive until the reply arrives, even if callers stop waiting.
+type ShareReply = Result<SendBox<Retained<SCShareableContent>>, String>;
+struct PendingShare {
+    rx: mpsc::Receiver<ShareReply>,
+    _block: SendBox<block2::RcBlock<dyn Fn(*mut SCShareableContent, *mut NSError)>>,
+}
+
+/// The one shareable-content request that has been sent but not answered yet.
+static PENDING_SHARE: Mutex<Option<PendingShare>> = Mutex::new(None);
+
+/// Set while ScreenCaptureKit has not answered for longer than REPLY_WAIT, e.g. while
+/// macOS waits for someone to answer a screen-recording consent alert.
+static WAITING: AtomicBool = AtomicBool::new(false);
+
+/// True while capture is waiting for ScreenCaptureKit (or screen-recording approval).
+pub fn waiting_for_capture() -> bool {
+    WAITING.load(Ordering::Relaxed)
+}
+
+fn set_waiting(on: bool, what: &str) {
+    let was = WAITING.swap(on, Ordering::Relaxed);
+    if on && !was {
+        log::warn!(
+            "waiting for screen-recording approval: ScreenCaptureKit has not answered {what} for {} s; keeping this one request open and not exiting (if an alert asking to bypass the system private window picker is on screen, click Allow)",
+            REPLY_WAIT.as_secs()
+        );
+    } else if !on && was {
+        log::info!("ScreenCaptureKit answered {what}; no longer waiting");
     }
+}
+
+/// The displays and windows ScreenCaptureKit lets this process capture. At most one
+/// request is outstanding: while an earlier one is unanswered, callers keep waiting on
+/// it instead of sending a new one, so a pending consent alert never gets duplicates.
+/// Never gives up on a slow reply; errors are only ScreenCaptureKit's own.
+fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
+    let mut pending = PENDING_SHARE.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.is_none() {
+        let (tx, rx) = mpsc::channel::<ShareReply>();
+        let block =
+            block2::RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
+                let r = match unsafe { Retained::retain(content) } {
+                    Some(c) => Ok(SendBox(c)),
+                    None => Err(unsafe { err.as_ref() }
+                        .map(|e| e.localizedDescription().to_string())
+                        .unwrap_or_else(|| "no shareable content".into())),
+                };
+                let _ = tx.send(r);
+            });
+        unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&block) };
+        *pending = Some(PendingShare {
+            rx,
+            _block: SendBox(block),
+        });
+    }
+    let mut waited = 0u64;
+    let reply = loop {
+        let rx = &pending.as_ref().expect("pending request").rx;
+        match rx.recv_timeout(REPLY_WAIT) {
+            Ok(r) => break Some(r),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                waited += REPLY_WAIT.as_secs();
+                set_waiting(true, "the display list");
+                if waited % 60 == 0 {
+                    log::warn!("still waiting for screen-recording approval ({waited} s so far)");
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break None,
+        }
+    };
+    *pending = None;
+    drop(pending);
+    set_waiting(false, "the display list");
+    match reply {
+        Some(Ok(c)) => Ok(c.0),
+        Some(Err(e)) => Err(format!(
+            "{e} (is Screen Recording allowed in System Settings > Privacy & Security?)"
+        )),
+        None => Err("ScreenCaptureKit dropped the display list request".into()),
+    }
+}
+
+fn shareable_display(id: u32) -> Result<Retained<SCDisplay>, String> {
+    let content = shareable_content()?;
+    unsafe { content.displays() }
+        .iter()
+        .find(|d| unsafe { d.displayID() } == id)
+        .ok_or_else(|| {
+            format!("display {id} is not available for capture (is Screen Recording allowed in System Settings > Privacy & Security?)")
+        })
 }
 
 /// Starts capturing `display` with the outputs in `types`; `configure` sets up the
@@ -138,11 +210,23 @@ pub fn start(
         let _ = tx.send(unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string()));
     });
     unsafe { stream.startCaptureWithCompletionHandler(Some(&done)) };
-    match rx.recv_timeout(Duration::from_secs(10)) {
-        Ok(None) => {}
-        Ok(Some(e)) => return Err(format!("starting capture: {e}")),
-        Err(_) => return Err("timed out starting capture".into()),
+    // Like the display list, a slow start is waited out rather than abandoned: dropping
+    // the stream here and starting another would add another capture request.
+    loop {
+        match rx.recv_timeout(REPLY_WAIT) {
+            Ok(None) => break,
+            Ok(Some(e)) => {
+                set_waiting(false, "the capture start");
+                return Err(format!("starting capture: {e}"));
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                set_waiting(false, "the capture start");
+                return Err("starting capture: ScreenCaptureKit dropped the request".into());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => set_waiting(true, "the capture start"),
+        }
     }
+    set_waiting(false, "the capture start");
     Ok(Stream {
         stream: SendBox(stream),
         _output: SendBox(output),
