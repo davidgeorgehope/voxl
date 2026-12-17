@@ -94,15 +94,23 @@ pub fn spawn(
             #[cfg(target_os = "macos")]
             let mut p = match p {
                 Some(p) => p,
-                None => loop {
-                    match build(&cfg, &hub) {
-                        Ok(p) => break p,
-                        Err(e) => {
-                            log::warn!("video init failed ({e}); retrying in 5 s");
-                            std::thread::sleep(std::time::Duration::from_secs(5));
+                None => {
+                    let mut failures = 0;
+                    loop {
+                        match build(&cfg, &hub) {
+                            Ok(p) => break p,
+                            Err(e) => {
+                                let delay = crate::mac::stream::retry_delay(failures);
+                                failures = failures.saturating_add(1);
+                                log::warn!(
+                                    "video init failed ({e}); retrying in {} s",
+                                    delay.as_secs()
+                                );
+                                std::thread::sleep(delay);
+                            }
                         }
                     }
-                },
+                }
             };
             #[cfg(not(target_os = "macos"))]
             let mut p = p.take().expect("pipeline built before start");
@@ -114,7 +122,14 @@ pub fn spawn(
                     ret_rx,
                     encode,
                 } = p;
-                if let Err(e) = capture_loop(&mut cap, cfg.clone(), hub.clone(), job_tx, ret_rx, zero_copy) {
+                if let Err(e) = capture_loop(
+                    &mut cap,
+                    cfg.clone(),
+                    hub.clone(),
+                    job_tx,
+                    ret_rx,
+                    zero_copy,
+                ) {
                     #[cfg(target_os = "linux")]
                     let resized = cap.geometry_changed();
                     #[cfg(not(target_os = "linux"))]
@@ -150,25 +165,27 @@ pub fn spawn(
                 p = loop {
                     match build(&cfg, &hub) {
                         Ok(p) => break p,
+                        Err(e) if cfg!(target_os = "macos") => {
+                            // Never exit on macOS: launchd would respawn voxl, and each new
+                            // process can raise another screen-recording consent alert.
+                            // Back off 5 s, 10 s, 20 s, then 30 s between attempts.
+                            let delay = crate::mac::stream::retry_delay(tries);
+                            tries += 1;
+                            log::warn!(
+                                "video restart failed ({e}); retrying in {} s",
+                                delay.as_secs()
+                            );
+                            std::thread::sleep(delay);
+                            if tries == 3 && crate::mac::vdisplay::apply(None).is_none() {
+                                hub.hello_extra
+                                    .lock()
+                                    .insert("virtual".into(), false.into());
+                            }
+                        }
                         Err(e) if tries < 4 => {
                             tries += 1;
                             log::warn!("video restart failed ({e}); retrying");
                             std::thread::sleep(std::time::Duration::from_millis(1500));
-                            #[cfg(target_os = "macos")]
-                            if tries == 3 && crate::mac::vdisplay::apply(None).is_none() {
-                                hub.hello_extra.lock().insert("virtual".into(), false.into());
-                            }
-                        }
-                        Err(e) if cfg!(target_os = "macos") => {
-                            // Never exit on macOS: launchd would respawn voxl, and each new
-                            // process can raise another screen-recording consent alert.
-                            log::warn!("video restart failed ({e}); retrying in 5 s");
-                            tries += 1;
-                            std::thread::sleep(std::time::Duration::from_secs(5));
-                            #[cfg(target_os = "macos")]
-                            if tries == 3 && crate::mac::vdisplay::apply(None).is_none() {
-                                hub.hello_extra.lock().insert("virtual".into(), false.into());
-                            }
                         }
                         Err(e) => {
                             log::error!("video restart failed: {e}");
@@ -1333,7 +1350,11 @@ fn encode_loop_vt(
         // Same budget as one stripe of the x264 path: up to twice the target per frame
         // stream, four times for paint-over.
         let share = target.saturating_mul(2).max(target + 1);
-        let cap = if job.paintover { share.saturating_mul(2) } else { share };
+        let cap = if job.paintover {
+            share.saturating_mul(2)
+        } else {
+            share
+        };
         let ts = job.captured_at.duration_since(epoch).as_millis() as i64;
         let mut results: Vec<Option<(bool, Vec<u8>)>> = vec![None, None, None];
         let mut submitted = [false; 3];

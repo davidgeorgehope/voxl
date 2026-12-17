@@ -161,6 +161,7 @@ pub fn spawn(_device: String, bitrate: i32, hub: Arc<Hub>) {
                     .iter()
                     .any(|c| c.audio.load(Ordering::Relaxed))
             };
+            let mut failures = 0u32;
             loop {
                 if !want() {
                     std::thread::sleep(Duration::from_millis(200));
@@ -200,11 +201,18 @@ pub fn spawn(_device: String, bitrate: i32, hub: Arc<Hub>) {
                 let s = match s {
                     Ok(s) => s,
                     Err(e) => {
-                        log::warn!("audio capture failed ({e}); retrying");
-                        std::thread::sleep(Duration::from_secs(2));
+                        // Back off 5 s, 10 s, 20 s, then 30 s instead of retrying every 2 s.
+                        let delay = stream::retry_delay(failures);
+                        failures = failures.saturating_add(1);
+                        log::warn!(
+                            "audio capture failed ({e}); retrying in {} s",
+                            delay.as_secs()
+                        );
+                        std::thread::sleep(delay);
                         continue;
                     }
                 };
+                failures = 0;
                 log::info!("audio capture started");
                 while want() && !s.stopped.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(200));
