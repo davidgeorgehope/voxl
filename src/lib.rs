@@ -12,6 +12,8 @@ mod capture;
 mod convert;
 #[cfg(target_os = "linux")]
 mod corners;
+#[cfg(any(windows, test))]
+mod cursor_overlay;
 #[cfg(target_os = "linux")]
 mod desktop;
 mod encoder;
@@ -443,6 +445,10 @@ async fn serve(a: HashMap<String, String>) {
         ),
         None => log::info!("login off (--enable-basic-auth=false): anyone who reaches {page} can use this desktop"),
     }
+    // --show-cursor: the PC's own cursor drawn into the video (for a mouse on the PC
+    // itself); viewers can switch it with "hc".
+    #[cfg(windows)]
+    win::desktop::set_host_cursor(&hub, truthy(a.get("show-cursor"), read_only));
     let shutdown_hub = hub.clone();
     tokio::spawn(async move {
         #[cfg(unix)]

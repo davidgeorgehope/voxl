@@ -1,7 +1,10 @@
 //! Cursor shape tracking and two-way clipboard sync (text and images) on Windows.
-//! Clients draw the cursor themselves from the images sent here, as on Linux.
+//! Clients draw the cursor themselves from the images sent here, as on Linux. In
+//! host-cursor mode (--show-cursor, or "hc,1" from a viewer) capture draws it into the
+//! video instead, for a mouse attached to the PC itself, and clients get a transparent one.
 
-use crate::hub::{Hub, Out};
+use crate::cursor_overlay::Shape;
+use crate::hub::{Hub, Out, Wake};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::ffi::c_void;
@@ -475,50 +478,161 @@ fn cursor_image(c: HICON) -> Option<(usize, usize, u32, u32, Vec<u8>)> {
     Some((w, h, hx, hy, rgba))
 }
 
-/// Polls the cursor and sends its image whenever the shape changes.
+/// The host cursor, for capture to draw in host-cursor mode.
+pub struct HostCursor {
+    /// Draw it into the video (clients get a transparent cursor).
+    pub on: bool,
+    /// The current image; None while the cursor is hidden.
+    pub shape: Option<Arc<Shape>>,
+    /// The pointer on the virtual desktop, in physical pixels.
+    pub pos: (i32, i32),
+}
+
+pub static HOST_CURSOR: Mutex<HostCursor> = Mutex::new(HostCursor {
+    on: false,
+    shape: None,
+    pos: (0, 0),
+});
+
+/// The capturer's wake, so a pointer move is drawn even when the desktop didn't change.
+pub static CAPTURE_WAKE: Mutex<Option<Arc<Wake>>> = Mutex::new(None);
+
+fn wake_capture() {
+    if let Some(w) = CAPTURE_WAKE.lock().as_ref() {
+        w.signal();
+    }
+}
+
+/// Turns host-cursor mode on or off and tells every viewer; the cursor thread sends
+/// them the transparent or the real cursor on its next poll.
+pub fn set_host_cursor(hub: &Hub, on: bool) {
+    HOST_CURSOR.lock().on = on;
+    hub.hello_extra
+        .lock()
+        .insert("hostCursor".into(), on.into());
+    let msg = serde_json::json!({ "t": "hostCursor", "on": on }).to_string();
+    hub.broadcast(|| Out::Text(msg.clone()));
+    log::info!("host cursor {}", if on { "on" } else { "off" });
+    wake_capture();
+}
+
+fn cursor_info() -> Option<CURSORINFO> {
+    let mut ci = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetCursorInfo(&mut ci) }.ok()?;
+    Some(ci)
+}
+
+/// Desktop duplication saw the pointer move: in host-cursor mode, take the new position
+/// now instead of at the cursor thread's next poll.
+pub fn pointer_moved() {
+    if !HOST_CURSOR.lock().on {
+        return;
+    }
+    let Some(ci) = cursor_info() else {
+        return;
+    };
+    let pos = (ci.ptScreenPos.x, ci.ptScreenPos.y);
+    let mut c = HOST_CURSOR.lock();
+    if c.pos != pos {
+        c.pos = pos;
+        drop(c);
+        wake_capture();
+    }
+}
+
+/// A cursor message: type, pad, width, height, hot x, hot y (u16 each), serial (u32),
+/// then RGBA.
+fn cursor_msg(w: usize, h: usize, hx: u32, hy: u32, serial: u32, rgba: &[u8]) -> Bytes {
+    let mut msg = Vec::with_capacity(14 + rgba.len());
+    msg.push(0x03);
+    msg.push(0);
+    msg.extend_from_slice(&(w as u16).to_be_bytes());
+    msg.extend_from_slice(&(h as u16).to_be_bytes());
+    msg.extend_from_slice(&(hx as u16).to_be_bytes());
+    msg.extend_from_slice(&(hy as u16).to_be_bytes());
+    msg.extend_from_slice(&serial.to_be_bytes());
+    msg.extend_from_slice(rgba);
+    Bytes::from(msg)
+}
+
+/// Polls the cursor: sends its image whenever the shape changes (a transparent one in
+/// host-cursor mode) and keeps HOST_CURSOR current for capture.
 fn cursor_loop(hub: Arc<Hub>) {
     super::follow_input_desktop();
     let mut last: Option<(isize, bool)> = None;
     let mut serial = 0u32;
+    // The real cursor message, and what clients last got: Some(serial) for the real
+    // cursor, None for the transparent one.
+    let mut real: Option<Bytes> = None;
+    let mut sent: Option<Option<u32>> = None;
     loop {
         std::thread::sleep(Duration::from_millis(16));
         if hub.clients.lock().is_empty() {
             last = None;
+            sent = None;
             continue;
         }
-        let mut ci = CURSORINFO {
-            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
-            ..Default::default()
+        let Some(ci) = cursor_info() else {
+            continue;
         };
-        if unsafe { GetCursorInfo(&mut ci) }.is_err() {
-            continue;
-        }
         let shown = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();
         let key = (ci.hCursor.0 as isize, shown);
-        if last == Some(key) {
+        let mut changed = false;
+        if last != Some(key) {
+            last = Some(key);
+            let img = if shown {
+                match cursor_image(HICON(ci.hCursor.0)) {
+                    Some(c) => Some(c),
+                    None => continue,
+                }
+            } else {
+                None
+            };
+            serial = serial.wrapping_add(1);
+            // A hidden cursor is a transparent pixel.
+            real = Some(match &img {
+                Some((w, h, hx, hy, rgba)) => cursor_msg(*w, *h, *hx, *hy, serial, rgba),
+                None => cursor_msg(1, 1, 0, 0, serial, &[0; 4]),
+            });
+            HOST_CURSOR.lock().shape = img.map(|(w, h, hx, hy, rgba)| {
+                Arc::new(Shape {
+                    w,
+                    h,
+                    hx: hx as i32,
+                    hy: hy as i32,
+                    rgba,
+                })
+            });
+            changed = true;
+        }
+        let pos = (ci.ptScreenPos.x, ci.ptScreenPos.y);
+        let on = {
+            let mut c = HOST_CURSOR.lock();
+            if c.pos != pos {
+                c.pos = pos;
+                changed = true;
+            }
+            c.on
+        };
+        if on && changed {
+            wake_capture();
+        }
+        let want = (!on).then_some(serial);
+        if sent == Some(want) {
             continue;
         }
-        last = Some(key);
-        // A hidden cursor is a transparent pixel.
-        let (w, h, hx, hy, rgba) = if shown {
-            match cursor_image(HICON(ci.hCursor.0)) {
-                Some(c) => c,
+        let b = if on {
+            cursor_msg(1, 1, 0, 0, serial, &[0; 4])
+        } else {
+            match &real {
+                Some(b) => b.clone(),
                 None => continue,
             }
-        } else {
-            (1, 1, 0, 0, vec![0; 4])
         };
-        serial = serial.wrapping_add(1);
-        let mut msg = Vec::with_capacity(14 + rgba.len());
-        msg.push(0x03);
-        msg.push(0);
-        msg.extend_from_slice(&(w as u16).to_be_bytes());
-        msg.extend_from_slice(&(h as u16).to_be_bytes());
-        msg.extend_from_slice(&(hx as u16).to_be_bytes());
-        msg.extend_from_slice(&(hy as u16).to_be_bytes());
-        msg.extend_from_slice(&serial.to_be_bytes());
-        msg.extend_from_slice(&rgba);
-        let b = Bytes::from(msg);
+        sent = Some(want);
         *hub.cursor.lock() = Some(b.clone());
         hub.broadcast(|| Out::Bin(b.clone()));
     }

@@ -184,7 +184,9 @@ fn build_after_change(cfg: &VideoConfig, hub: &Arc<Hub>) -> Result<Pipeline, Str
             match build(cfg, hub) {
                 Ok(p) => return Ok(p),
                 Err(e) if start.elapsed() + delay < std::time::Duration::from_secs(5) => {
-                    log::warn!("capture not ready after display change ({e}); retrying in {delay:?}");
+                    log::warn!(
+                        "capture not ready after display change ({e}); retrying in {delay:?}"
+                    );
                     std::thread::sleep(delay);
                     delay = (delay * 2).min(std::time::Duration::from_millis(1000));
                 }

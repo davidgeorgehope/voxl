@@ -3,9 +3,11 @@
 //! those into a BGRA frame in memory and wakes the video thread, which runs the same
 //! damage bookkeeping as XDamage: nothing is converted or encoded while the screen is
 //! still, and x264 skips the macroblocks that didn't change. Duplication leaves the
-//! cursor out, so clients draw it themselves (see desktop.rs).
+//! cursor out, so clients draw it themselves (see desktop.rs); in host-cursor mode it is
+//! drawn onto the frame here (see cursor_overlay.rs).
 
 use super::Geometry;
+use crate::cursor_overlay::{top_left, Overlay};
 use crate::hub::{Waitable, Wake};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -66,6 +68,8 @@ pub struct Capturer {
     thread: Option<std::thread::JoinHandle<()>>,
     last_check: Instant,
     rebuild: bool,
+    /// The host cursor drawn onto `frame` in host-cursor mode.
+    cursor: Overlay,
 }
 
 /// What the capture thread needs, all of it created on that thread.
@@ -278,6 +282,9 @@ fn capture_thread(mut d: Dup, shared: Arc<Mutex<Shared>>, wake: Arc<Wake>, stop:
                 continue;
             }
         }
+        if info.LastMouseUpdateTime != 0 {
+            super::desktop::pointer_moved();
+        }
         // Only the pointer moved: no new desktop image.
         if info.LastPresentTime == 0 && !first {
             let _ = unsafe { d.dup.ReleaseFrame() };
@@ -371,7 +378,9 @@ impl Capturer {
             thread: Some(thread),
             last_check: Instant::now(),
             rebuild: false,
+            cursor: Overlay::default(),
         };
+        *super::desktop::CAPTURE_WAKE.lock() = Some(me.wake.clone());
         // Duplication opens with a full frame; have it before anything is converted.
         let t = Instant::now();
         while me.shared.lock().frames == 0 && t.elapsed() < Duration::from_secs(3) {
@@ -401,6 +410,7 @@ impl Capturer {
             std::mem::take(&mut s.rects)
         };
         self.add_damage(rects);
+        self.track_cursor();
         if self.last_check.elapsed() >= Duration::from_secs(1) {
             self.last_check = Instant::now();
             // The display moved on the virtual desktop (another display arranged).
@@ -417,6 +427,25 @@ impl Capturer {
             }
         }
         Ok(())
+    }
+
+    /// Host-cursor mode: where the cursor is drawn now; the areas it leaves and enters
+    /// are damage, so a pointer move is encoded even when the desktop didn't change.
+    fn track_cursor(&mut self) {
+        let want = {
+            let c = super::desktop::HOST_CURSOR.lock();
+            match (&c.shape, c.on) {
+                (Some(s), true) => {
+                    let origin = (self.geometry.left, self.geometry.top);
+                    Some((s.clone(), top_left(s, c.pos, origin)))
+                }
+                _ => None,
+            }
+        };
+        let damage = self
+            .cursor
+            .set(want, self.geometry.width, self.geometry.height);
+        self.add_damage(damage);
     }
 
     /// Record changed areas: rows and blocks for the encoder, `changes` for /wait.
@@ -475,6 +504,10 @@ impl Capturer {
         if s.buf.len() >= b && self.frame.len() >= b {
             self.frame[a..b].copy_from_slice(&s.buf[a..b]);
         }
+        // The rows just copied may have covered part of the cursor: put back what is
+        // under it and draw it again.
+        let (w, h) = (self.geometry.width, self.geometry.height);
+        self.cursor.draw(&mut self.frame, &s.buf, row, w, h);
         Ok(())
     }
 
@@ -500,6 +533,9 @@ impl Capturer {
             let mut s = self.shared.lock();
             let n = s.buf.len().min(self.frame.len());
             self.frame[..n].copy_from_slice(&s.buf[..n]);
+            let (w, h) = (self.geometry.width, self.geometry.height);
+            self.cursor
+                .draw(&mut self.frame, &s.buf, w as usize * 4, w, h);
             std::mem::take(&mut s.rects)
         };
         self.add_damage(rects);
