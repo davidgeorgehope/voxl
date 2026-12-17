@@ -335,6 +335,11 @@ The other flags work as on Linux; `--microphone-fifo` and the rounded-corner fla
 apply. Dynamic resolution picks the largest display mode that fits the viewer's window,
 and Windows restores the original mode when voxl exits.
 
+`--show-cursor` draws the PC's own cursor into the video, for a mouse or trackpad
+attached to the PC itself (default false, true with `--read-only`). A viewer can switch
+it at run time with the `hc,1` / `hc,0` command; while it is on, viewers get a
+transparent cursor, so only one shows.
+
 ### HTTPS
 
 `--tls-cert` and `--tls-key` serve HTTPS with a PEM certificate chain and key you

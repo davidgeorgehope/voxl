@@ -109,6 +109,9 @@ Desktop (this PC's screen):
   --resize-scale                display pixels per CSS pixel (default: the
                                 display's scaling)
   --read-only                   viewers only watch (default false)
+  --show-cursor                 draw the PC's cursor into the video, for a mouse
+                                on the PC itself; viewers can switch it
+                                (default: true with --read-only, else false)
   --scroll-px-per-notch         pixels one wheel notch scrolls (default 180)
 ";
 

@@ -367,6 +367,13 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                 s.hub.wake();
             }
         }
+        // Draw the PC's own cursor into the video (a mouse on the PC itself), or not.
+        #[cfg(windows)]
+        "hc" => {
+            if let Some(on) = crate::cursor_overlay::parse_toggle(rest) {
+                crate::win::desktop::set_host_cursor(&s.hub, on);
+            }
+        }
         "m" => {
             if let (Some(x), Some(y)) = (num(&mut it), num(&mut it)) {
                 input(InputEvent::Move { x, y });
