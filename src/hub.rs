@@ -401,6 +401,10 @@ impl Hub {
         m.insert("stripes".into(), serde_json::json!(*self.stripes.lock()));
         let codecs: Vec<&str> = self.codecs.lock().iter().map(|c| c.name()).collect();
         m.insert("codecs".into(), serde_json::json!(codecs));
+        #[cfg(target_os = "macos")]
+        if crate::mac::stream::waiting_for_capture() {
+            m.insert("capture".into(), "waiting for screen-recording approval".into());
+        }
         serde_json::Value::Object(m).to_string()
     }
 

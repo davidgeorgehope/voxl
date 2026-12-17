@@ -82,10 +82,31 @@ pub fn spawn(
     if let Some(s) = &screen {
         *hub.resize_max.lock() = Some(s.max());
     }
-    let mut p = build(&cfg, &hub)?;
+    // macOS: don't block startup (and don't exit) when ScreenCaptureKit is slow or
+    // waits for screen-recording approval; the server starts and capture follows.
+    #[cfg(target_os = "macos")]
+    let p = None;
+    #[cfg(not(target_os = "macos"))]
+    let mut p = Some(build(&cfg, &hub)?);
     std::thread::Builder::new()
         .name("capture".into())
-        .spawn(move || loop {
+        .spawn(move || {
+        #[cfg(target_os = "macos")]
+        let mut p = match p {
+            Some(p) => p,
+            None => loop {
+                match build(&cfg, &hub) {
+                    Ok(p) => break p,
+                    Err(e) => {
+                        log::warn!("video init failed ({e}); retrying in 5 s");
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                    }
+                }
+            },
+        };
+        #[cfg(not(target_os = "macos"))]
+        let mut p = p.take().expect("pipeline built before start");
+        loop {
             let Pipeline {
                 mut cap,
                 zero_copy,
@@ -138,12 +159,24 @@ pub fn spawn(
                             hub.hello_extra.lock().insert("virtual".into(), false.into());
                         }
                     }
+                    Err(e) if cfg!(target_os = "macos") => {
+                        // Never exit on macOS: launchd would respawn voxl, and each new
+                        // process can raise another screen-recording consent alert.
+                        log::warn!("video restart failed ({e}); retrying in 5 s");
+                        tries += 1;
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        #[cfg(target_os = "macos")]
+                        if tries == 3 && crate::mac::vdisplay::apply(None).is_none() {
+                            hub.hello_extra.lock().insert("virtual".into(), false.into());
+                        }
+                    }
                     Err(e) => {
                         log::error!("video restart failed: {e}");
                         std::process::exit(1);
                     }
                 }
             };
+        }
         })
         .unwrap();
     Ok(())
