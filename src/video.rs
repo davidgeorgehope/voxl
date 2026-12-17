@@ -91,92 +91,92 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("capture".into())
         .spawn(move || {
-        #[cfg(target_os = "macos")]
-        let mut p = match p {
-            Some(p) => p,
-            None => loop {
-                match build(&cfg, &hub) {
-                    Ok(p) => break p,
-                    Err(e) => {
-                        log::warn!("video init failed ({e}); retrying in 5 s");
-                        std::thread::sleep(std::time::Duration::from_secs(5));
-                    }
-                }
-            },
-        };
-        #[cfg(not(target_os = "macos"))]
-        let mut p = p.take().expect("pipeline built before start");
-        loop {
-            let Pipeline {
-                mut cap,
-                zero_copy,
-                job_tx,
-                ret_rx,
-                encode,
-            } = p;
-            if let Err(e) = capture_loop(&mut cap, cfg.clone(), hub.clone(), job_tx, ret_rx, zero_copy) {
-                #[cfg(target_os = "linux")]
-                let resized = cap.geometry_changed();
-                #[cfg(not(target_os = "linux"))]
-                let resized = false;
-                if resized {
-                    log::info!("capture geometry changed: {e}");
-                } else if cfg!(target_os = "macos") {
-                    // ScreenCaptureKit drops streams on display changes; start over.
-                    log::warn!("capture loop ended: {e}; restarting capture");
-                } else {
-                    log::error!("capture loop ended: {e}");
-                    std::process::exit(1);
-                }
-            }
-            drop(cap);
-            let _ = encode.join();
             #[cfg(target_os = "macos")]
-            if hub.vd_dirty.swap(false, Ordering::Relaxed) {
-                let req = hub.vd_req.lock().map(|(_, w, h, d)| (w, h, d));
-                let on = crate::mac::vdisplay::apply(req).is_some();
-                hub.hello_extra.lock().insert("virtual".into(), on.into());
-            }
-            let req = hub.resize_req.lock().take();
-            if let (Some(s), Some((w, h))) = (screen.as_mut(), req) {
-                if let Err(e) = s.resize(w, h) {
-                    log::warn!("resize to {w}x{h} failed: {e}");
-                }
-            }
-            // Display changes (a virtual display coming or going) can briefly leave
-            // ScreenCaptureKit unable to start: retry, then give up the virtual display,
-            // before exiting for launchd to restart.
-            let mut tries = 0;
-            p = loop {
-                match build(&cfg, &hub) {
-                    Ok(p) => break p,
-                    Err(e) if tries < 4 => {
-                        tries += 1;
-                        log::warn!("video restart failed ({e}); retrying");
-                        std::thread::sleep(std::time::Duration::from_millis(1500));
-                        #[cfg(target_os = "macos")]
-                        if tries == 3 && crate::mac::vdisplay::apply(None).is_none() {
-                            hub.hello_extra.lock().insert("virtual".into(), false.into());
+            let mut p = match p {
+                Some(p) => p,
+                None => loop {
+                    match build(&cfg, &hub) {
+                        Ok(p) => break p,
+                        Err(e) => {
+                            log::warn!("video init failed ({e}); retrying in 5 s");
+                            std::thread::sleep(std::time::Duration::from_secs(5));
                         }
                     }
-                    Err(e) if cfg!(target_os = "macos") => {
-                        // Never exit on macOS: launchd would respawn voxl, and each new
-                        // process can raise another screen-recording consent alert.
-                        log::warn!("video restart failed ({e}); retrying in 5 s");
-                        tries += 1;
-                        std::thread::sleep(std::time::Duration::from_secs(5));
-                        #[cfg(target_os = "macos")]
-                        if tries == 3 && crate::mac::vdisplay::apply(None).is_none() {
-                            hub.hello_extra.lock().insert("virtual".into(), false.into());
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("video restart failed: {e}");
+                },
+            };
+            #[cfg(not(target_os = "macos"))]
+            let mut p = p.take().expect("pipeline built before start");
+            loop {
+                let Pipeline {
+                    mut cap,
+                    zero_copy,
+                    job_tx,
+                    ret_rx,
+                    encode,
+                } = p;
+                if let Err(e) = capture_loop(&mut cap, cfg.clone(), hub.clone(), job_tx, ret_rx, zero_copy) {
+                    #[cfg(target_os = "linux")]
+                    let resized = cap.geometry_changed();
+                    #[cfg(not(target_os = "linux"))]
+                    let resized = false;
+                    if resized {
+                        log::info!("capture geometry changed: {e}");
+                    } else if cfg!(target_os = "macos") {
+                        // ScreenCaptureKit drops streams on display changes; start over.
+                        log::warn!("capture loop ended: {e}; restarting capture");
+                    } else {
+                        log::error!("capture loop ended: {e}");
                         std::process::exit(1);
                     }
                 }
-            };
-        }
+                drop(cap);
+                let _ = encode.join();
+                #[cfg(target_os = "macos")]
+                if hub.vd_dirty.swap(false, Ordering::Relaxed) {
+                    let req = hub.vd_req.lock().map(|(_, w, h, d)| (w, h, d));
+                    let on = crate::mac::vdisplay::apply(req).is_some();
+                    hub.hello_extra.lock().insert("virtual".into(), on.into());
+                }
+                let req = hub.resize_req.lock().take();
+                if let (Some(s), Some((w, h))) = (screen.as_mut(), req) {
+                    if let Err(e) = s.resize(w, h) {
+                        log::warn!("resize to {w}x{h} failed: {e}");
+                    }
+                }
+                // Display changes (a virtual display coming or going) can briefly leave
+                // ScreenCaptureKit unable to start: retry, then give up the virtual display,
+                // before exiting for launchd to restart.
+                let mut tries = 0;
+                p = loop {
+                    match build(&cfg, &hub) {
+                        Ok(p) => break p,
+                        Err(e) if tries < 4 => {
+                            tries += 1;
+                            log::warn!("video restart failed ({e}); retrying");
+                            std::thread::sleep(std::time::Duration::from_millis(1500));
+                            #[cfg(target_os = "macos")]
+                            if tries == 3 && crate::mac::vdisplay::apply(None).is_none() {
+                                hub.hello_extra.lock().insert("virtual".into(), false.into());
+                            }
+                        }
+                        Err(e) if cfg!(target_os = "macos") => {
+                            // Never exit on macOS: launchd would respawn voxl, and each new
+                            // process can raise another screen-recording consent alert.
+                            log::warn!("video restart failed ({e}); retrying in 5 s");
+                            tries += 1;
+                            std::thread::sleep(std::time::Duration::from_secs(5));
+                            #[cfg(target_os = "macos")]
+                            if tries == 3 && crate::mac::vdisplay::apply(None).is_none() {
+                                hub.hello_extra.lock().insert("virtual".into(), false.into());
+                            }
+                        }
+                        Err(e) => {
+                            log::error!("video restart failed: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                };
+            }
         })
         .unwrap();
     Ok(())

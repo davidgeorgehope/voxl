@@ -114,15 +114,16 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
     let mut pending = PENDING_SHARE.lock().unwrap_or_else(|e| e.into_inner());
     if pending.is_none() {
         let (tx, rx) = mpsc::channel::<ShareReply>();
-        let block = block2::RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
-            let r = match unsafe { Retained::retain(content) } {
-                Some(c) => Ok(SendBox(c)),
-                None => Err(unsafe { err.as_ref() }
-                    .map(|e| e.localizedDescription().to_string())
-                    .unwrap_or_else(|| "no shareable content".into())),
-            };
-            let _ = tx.send(r);
-        });
+        let block =
+            block2::RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
+                let r = match unsafe { Retained::retain(content) } {
+                    Some(c) => Ok(SendBox(c)),
+                    None => Err(unsafe { err.as_ref() }
+                        .map(|e| e.localizedDescription().to_string())
+                        .unwrap_or_else(|| "no shareable content".into())),
+                };
+                let _ = tx.send(r);
+            });
         unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&block) };
         *pending = Some(PendingShare {
             rx,

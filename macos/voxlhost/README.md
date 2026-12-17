@@ -1,7 +1,7 @@
 # VoxlHost: stable host app for voxl's macOS permissions
 
 macOS attributes a child process's screen capture and accessibility use to the
-*responsible* process. When voxl is started through a launcher, that is the launcher.
+_responsible_ process. When voxl is started through a launcher, that is the launcher.
 The old launcher `voxl-launch` was ad-hoc signed, so its code identity was its cdhash,
 and as a bare executable it was keyed by path.
 

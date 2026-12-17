@@ -403,7 +403,10 @@ impl Hub {
         m.insert("codecs".into(), serde_json::json!(codecs));
         #[cfg(target_os = "macos")]
         if crate::mac::stream::waiting_for_capture() {
-            m.insert("capture".into(), "waiting for screen-recording approval".into());
+            m.insert(
+                "capture".into(),
+                "waiting for screen-recording approval".into(),
+            );
         }
         serde_json::Value::Object(m).to_string()
     }
