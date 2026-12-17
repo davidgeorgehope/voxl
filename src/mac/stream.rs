@@ -69,6 +69,9 @@ pub struct Stream {
     _queue: SendBox<dispatch2::DispatchRetained<DispatchQueue>>,
     /// Set when ScreenCaptureKit ends the stream (display gone, permission revoked).
     pub stopped: Arc<AtomicBool>,
+    /// Set once stopCapture has been sent, so a failed start that was torn down
+    /// explicitly is not stopped a second time when dropped.
+    stop_sent: AtomicBool,
 }
 
 /// How long one wait on a ScreenCaptureKit reply lasts before voxl says it is waiting.
@@ -167,6 +170,17 @@ fn shareable_display(id: u32) -> Result<Retained<SCDisplay>, String> {
         })
 }
 
+/// Stops a stream whose start failed, so a failed capture does not leave a
+/// ScreenCaptureKit connection to replayd behind for the next attempt.
+fn stop_failed_start(stream: &SCStream) {
+    let (tx, rx) = mpsc::channel::<()>();
+    let done = block2::RcBlock::new(move |_err: *mut NSError| {
+        let _ = tx.send(());
+    });
+    unsafe { stream.stopCaptureWithCompletionHandler(Some(&done)) };
+    let _ = rx.recv_timeout(Duration::from_secs(2));
+}
+
 /// Starts capturing `display` with the outputs in `types`; `configure` sets up the
 /// stream configuration and `handler` gets every sample buffer, on a capture queue.
 pub fn start(
@@ -217,10 +231,13 @@ pub fn start(
             Ok(None) => break,
             Ok(Some(e)) => {
                 set_waiting(false, "the capture start");
+                // Tear the failed stream down explicitly before the caller retries.
+                stop_failed_start(&stream);
                 return Err(format!("starting capture: {e}"));
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 set_waiting(false, "the capture start");
+                stop_failed_start(&stream);
                 return Err("starting capture: ScreenCaptureKit dropped the request".into());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => set_waiting(true, "the capture start"),
@@ -232,17 +249,45 @@ pub fn start(
         _output: SendBox(output),
         _queue: SendBox(queue),
         stopped,
+        stop_sent: AtomicBool::new(false),
     })
 }
 
-impl Drop for Stream {
-    fn drop(&mut self) {
-        // Wait for the stop, so a stream started right after (new size) doesn't overlap.
+impl Stream {
+    /// Stops the ScreenCaptureKit stream and waits (up to 2 s) for the stop to finish,
+    /// so its connection to replayd is closed before another stream starts.
+    fn stop(&self) {
+        if self.stop_sent.swap(true, Ordering::Relaxed) {
+            return;
+        }
         let (tx, rx) = mpsc::channel::<()>();
         let done = block2::RcBlock::new(move |_err: *mut NSError| {
             let _ = tx.send(());
         });
         unsafe { self.stream.0.stopCaptureWithCompletionHandler(Some(&done)) };
         let _ = rx.recv_timeout(Duration::from_secs(2));
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // Wait for the stop, so a stream started right after (new size) doesn't overlap.
+        self.stop();
+    }
+}
+
+/// Delay before capture attempt number `failures` + 1 after that many failures in a
+/// row: 5 s, 10 s, 20 s, then 30 s. Keeps a failing capture from reconnecting to
+/// replayd every couple of seconds.
+pub fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((5u64 << failures.min(3)).min(30))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn retry_delay_backs_off_from_5_to_30_s() {
+        let d: Vec<u64> = (0..8).map(|n| super::retry_delay(n).as_secs()).collect();
+        assert_eq!(d, [5, 10, 20, 30, 30, 30, 30, 30]);
     }
 }
