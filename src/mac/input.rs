@@ -44,6 +44,8 @@ pub enum InputEvent {
     },
     /// Remote clipboard update, ordered with the key events around it.
     Clipboard(super::desktop::ClipContent),
+    /// Fill Password: type this text as Unicode, never pressing Return. Cleared after typing.
+    TypeText(String),
     ReleaseAll,
     /// Release everything before exit.
     Shutdown,
@@ -359,6 +361,12 @@ impl Injector {
                 if let Some(c) = &self.clipboard {
                     c.set_blocking(content);
                 }
+            }
+            InputEvent::TypeText(mut text) => {
+                for c in text.chars().filter(|c| *c != '\r' && *c != '\n') {
+                    self.type_text(c);
+                }
+                crate::fill_password::zeroize_string(&mut text);
             }
             InputEvent::ReleaseAll | InputEvent::Shutdown => self.release_all(),
         }
