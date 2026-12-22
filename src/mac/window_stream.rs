@@ -458,8 +458,8 @@ fn run_session(
 
         let epoch = Instant::now();
         let mut last_poll = Instant::now();
-        let mut last_cfg = cfg;
-        let mut current_codec = codec;
+        let last_cfg = cfg;
+        let current_codec = codec;
         let mut rebuild = false;
 
         while !stop.load(Ordering::Relaxed) && !sc_stream.stopped.load(Ordering::Relaxed) {
@@ -479,8 +479,6 @@ fn run_session(
                 || cur_cfg.resize_target != last_cfg.resize_target
                 || client.codec() != current_codec
             {
-                last_cfg = cur_cfg;
-                current_codec = client.codec();
                 rebuild = true;
                 break;
             }
