@@ -460,6 +460,21 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
                 s.hub.wake();
             }
         }
+        // fp,<base64-utf8>: Fill Password. Types the decoded password (line breaks
+        // removed, so it never presses Return) via Unicode CGEvents. Refused for
+        // --read-only viewers by the guard above. The payload is never logged.
+        "fp" => {
+            #[cfg(target_os = "macos")]
+            match crate::fill_password::decode(rest) {
+                Some(text) => {
+                    input(InputEvent::TypeText(text));
+                    log::info!("client {} filled a password", c.id);
+                }
+                None => log::warn!("client {} sent an invalid fill-password message", c.id),
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = rest;
+        }
         // cl,<text>: a client's diagnostics line (decoder self-test results), logged.
         "cl" => {
             let t: String = rest.chars().take(300).filter(|c| !c.is_control()).collect();
@@ -617,6 +632,58 @@ mod tests {
         assert!(input >= 9, "{input} input events");
         assert_eq!(mic, 1);
         assert!(resized);
+    }
+
+    /// Input events produced by sending `msgs` (read-only or not).
+    fn input_events(read_only: bool, msgs: &[String]) -> Vec<InputEvent> {
+        let hub = Hub::new();
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        *hub.input.lock() = Some(input_tx);
+        let s = AppState {
+            hub: hub.clone(),
+            audio: true,
+            epoch: Instant::now(),
+            files: Arc::new(crate::files::Files {
+                root: std::env::temp_dir(),
+                upload: false,
+                download: false,
+                default_dir: String::new(),
+                max_upload_bytes: 0,
+            }),
+            mic: None,
+            resize: false,
+            read_only,
+            recorder: crate::record::Recorder::new(hub.clone(), Duration::from_secs(1)),
+            index: Bytes::new(),
+            favicon: Bytes::new(),
+            favicon_type: "image/x-icon",
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = hub.add_client(tx);
+        let mut rtts = Default::default();
+        for m in msgs {
+            handle_text(&s, &client, m, &mut rtts);
+        }
+        input_rx.try_iter().collect()
+    }
+
+    #[test]
+    fn fill_password_is_refused_for_read_only_viewers() {
+        use base64::Engine;
+        let msg = format!(
+            "fp,{}",
+            base64::engine::general_purpose::STANDARD.encode("hunter2")
+        );
+        let evs = input_events(true, &[msg.clone(), "fp".into()]);
+        assert!(evs.is_empty(), "a read-only viewer filled a password");
+        assert!(!READ_ONLY_COMMANDS.contains(&"fp"));
+        #[cfg(target_os = "macos")]
+        {
+            let evs = input_events(false, &[msg]);
+            assert!(matches!(&evs[..], [InputEvent::TypeText(t)] if t == "hunter2"));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = msg;
     }
 
     #[test]

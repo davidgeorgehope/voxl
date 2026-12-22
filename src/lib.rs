@@ -18,6 +18,7 @@ mod encoder;
 #[cfg(target_os = "macos")]
 mod vtenc;
 mod files;
+mod fill_password;
 mod help;
 mod hub;
 #[cfg(target_os = "linux")]
@@ -326,6 +327,12 @@ async fn serve(a: HashMap<String, String>) {
         extra.insert("mic".into(), mic.is_some().into());
         if read_only {
             extra.insert("readOnly".into(), true.into());
+        }
+        // Fill Password (fp,<base64>): Voxl Pocket types a Face ID-unlocked Mac
+        // password. macOS only, and never for --read-only viewers.
+        #[cfg(target_os = "macos")]
+        if !read_only {
+            extra.insert("fillPassword".into(), true.into());
         }
         // --virtual-display (macOS, experimental, default off): a client may ask for a
         // display of its own size (vd,W,H,scale) instead of the real screen. On a
