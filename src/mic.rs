@@ -1,4 +1,4 @@
-//! Microphone: Opus packets (or raw PCM) from a browser -> a FIFO that PulseAudio reads
+//! Microphone: Opus packets (or raw PCM) from a client -> a FIFO that PulseAudio reads
 //! as the VM's microphone (module-pipe-source), or on macOS and Windows an audio
 //! output device that loops back to an input (see `mac::mic`, `win::mic`). One client
 //! holds the microphone at a time; a client that turns its microphone on takes it over.
@@ -19,9 +19,16 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Binary WebSocket frame tag for client -> server sequenced Opus mic packets:
+/// `[0x03, seq_hi, seq_lo, ...opus_payload]`.
+pub const MIC_FRAME_TAG: u8 = 0x03;
+pub const MIC_CODEC: &str = "opus";
+pub const MIC_CHANNELS: u8 = 1;
+
 pub enum MicMsg {
     Start(u64),
     Opus(u64, Bytes),
+    OpusSeq(u64, u16, Bytes),
     Pcm(u64, Bytes),
     Stop(u64),
 }
@@ -44,9 +51,40 @@ pub const RATE: i32 = 48000;
 /// 20 ms, the pace at which the sink takes audio.
 pub const FRAME: usize = 960;
 /// Start playing once 40 ms is buffered, absorbing network jitter.
-const PREFILL: usize = 2 * FRAME;
+pub const PREFILL: usize = 2 * FRAME;
 /// At most 120 ms of audio waits to be played.
-const MAX_QUEUED: usize = 6 * FRAME;
+pub const MAX_QUEUED: usize = 6 * FRAME;
+
+/// Encodes a client -> server mic Opus frame: `[0x03, seq_hi, seq_lo, ...payload]`.
+#[cfg(test)]
+pub fn encode_mic_frame(seq: u16, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + payload.len());
+    out.push(MIC_FRAME_TAG);
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Decodes a client -> server mic Opus frame (`0x03` + 2-byte BE sequence + non-empty payload).
+pub fn decode_mic_frame(frame: &[u8]) -> Option<(u16, &[u8])> {
+    if frame.len() <= 3 || frame[0] != MIC_FRAME_TAG {
+        return None;
+    }
+    let seq = u16::from_be_bytes([frame[1], frame[2]]);
+    Some((seq, &frame[3..]))
+}
+
+/// Parses `mc,1`/`mc,0` (Voxl Pocket) or `mi,1`/`mi,0` (web client) text control commands.
+pub fn parse_mic_command(cmd: &str, rest: &str) -> Option<bool> {
+    if !matches!(cmd, "mc" | "mi") {
+        return None;
+    }
+    match rest.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 pub struct Queue {
@@ -57,23 +95,68 @@ pub struct Queue {
     underruns: usize,
 }
 
+impl Queue {
+    /// Pushes decoded PCM samples, capping total buffered samples at `MAX_QUEUED`
+    /// by dropping the oldest samples on overflow.
+    pub fn push(&mut self, samples: &[i16]) {
+        self.samples.extend(samples);
+        let over = self.samples.len().saturating_sub(MAX_QUEUED);
+        if over > 0 {
+            self.samples.drain(..over);
+            self.dropped += over;
+        }
+    }
+
+    /// Reads the next frame into `frame`: queued audio once `PREFILL` has been
+    /// reached, else silence. Records an underrun if the queue runs dry mid-stream.
+    pub fn pop_frame(&mut self, frame: &mut [i16]) {
+        if !self.playing && self.samples.len() >= PREFILL {
+            self.playing = true;
+        }
+        frame.fill(0);
+        if self.playing {
+            let n = self.samples.len().min(frame.len());
+            for (d, s) in frame.iter_mut().zip(self.samples.drain(..n)) {
+                *d = s;
+            }
+            if n < frame.len() {
+                self.playing = false; // ran dry: refill the jitter buffer first
+                self.underruns += 1;
+            }
+        }
+    }
+
+    /// Drains all buffered samples and resets playback state, returning `(dropped, underruns)`.
+    pub fn clear(&mut self) -> (usize, usize) {
+        let stats = (self.dropped, self.underruns);
+        *self = Queue::default();
+        stats
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn dropped(&self) -> usize {
+        self.dropped
+    }
+
+    #[cfg(test)]
+    pub fn underruns(&self) -> usize {
+        self.underruns
+    }
+}
+
 /// The next 20 ms to play: queued audio once the jitter buffer has filled, else silence.
 pub fn next_frame(queue: &Mutex<Queue>, frame: &mut [i16]) {
-    let mut q = queue.lock();
-    if !q.playing && q.samples.len() >= PREFILL {
-        q.playing = true;
-    }
-    frame.fill(0);
-    if q.playing {
-        let n = q.samples.len().min(frame.len());
-        for (d, s) in frame.iter_mut().zip(q.samples.drain(..n)) {
-            *d = s;
-        }
-        if n < frame.len() {
-            q.playing = false; // ran dry: refill the jitter buffer first
-            q.underruns += 1;
-        }
-    }
+    queue.lock().pop_frame(frame);
 }
 
 /// Opens the FIFO without blocking (fails until PulseAudio has it open for reading)
@@ -138,16 +221,18 @@ fn writer(path: std::ffi::CString, queue: Arc<Mutex<Queue>>) {
     }
 }
 
-/// `sink` is the FIFO's path on Linux and the output device's ID on macOS and Windows.
+/// `sink` is the FIFO's path on Linux and the output device's UID on macOS and Windows.
 pub fn spawn(sink: String, hub: Arc<Hub>) -> mpsc::Sender<MicMsg> {
     let (tx, rx) = mpsc::channel::<MicMsg>();
     let queue = Arc::new(Mutex::new(Queue::default()));
+    #[cfg(target_os = "macos")]
+    let (active_tx, active_rx) = mpsc::channel::<bool>();
     {
         let queue = queue.clone();
         #[cfg(target_os = "linux")]
         let run = move || writer(std::ffi::CString::new(sink).unwrap(), queue);
         #[cfg(target_os = "macos")]
-        let run = move || crate::mac::mic::play(&sink, queue);
+        let run = move || crate::mac::mic::play(&sink, queue, active_rx);
         #[cfg(windows)]
         let run = move || crate::win::mic::play(&sink, queue);
         std::thread::Builder::new()
@@ -165,6 +250,7 @@ pub fn spawn(sink: String, hub: Arc<Hub>) -> mpsc::Sender<MicMsg> {
                 return;
             }
             let mut owner: Option<u64> = None;
+            let mut last_seq: Option<u16> = None;
             let mut since = Instant::now();
             let mut pcm = vec![0i16; 5760];
             let tell = |id: u64, on: bool| {
@@ -173,34 +259,63 @@ pub fn spawn(sink: String, hub: Arc<Hub>) -> mpsc::Sender<MicMsg> {
                 }
             };
             let push = |samples: &[i16]| {
-                let mut q = queue.lock();
-                q.samples.extend(samples);
-                let over = q.samples.len().saturating_sub(MAX_QUEUED);
-                if over > 0 {
-                    q.samples.drain(..over);
-                    q.dropped += over;
-                }
+                queue.lock().push(samples);
             };
-            let reset = || {
-                let mut q = queue.lock();
-                let stats = (q.dropped, q.underruns);
-                *q = Queue::default();
-                stats
-            };
+            let reset = || queue.lock().clear();
             while let Ok(m) = rx.recv() {
                 match m {
                     MicMsg::Start(id) => {
+                        let was_idle = owner.is_none();
                         if let Some(prev) = owner.filter(|&p| p != id) {
                             tell(prev, false);
                         }
                         reset();
                         owner = Some(id);
+                        last_seq = None;
                         since = Instant::now();
+                        #[cfg(target_os = "macos")]
+                        if was_idle {
+                            let _ = active_tx.send(true);
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        let _ = was_idle;
                         tell(id, true);
                         log::info!("microphone on (client {id})");
                     }
                     MicMsg::Opus(id, b) if owner == Some(id) => {
-                        let n = unsafe { opus_decode(dec, b.as_ptr(), b.len() as i32, pcm.as_mut_ptr(), pcm.len() as c_int, 0) };
+                        let n = unsafe {
+                            opus_decode(
+                                dec,
+                                b.as_ptr(),
+                                b.len() as i32,
+                                pcm.as_mut_ptr(),
+                                pcm.len() as c_int,
+                                0,
+                            )
+                        };
+                        if n > 0 {
+                            push(&pcm[..n as usize]);
+                        }
+                    }
+                    MicMsg::OpusSeq(id, seq, b) if owner == Some(id) => {
+                        if let Some(prev) = last_seq {
+                            let delta = seq.wrapping_sub(prev);
+                            if delta == 0 || delta > 32768 {
+                                // Duplicate or out-of-order stale packet: drop cleanly.
+                                continue;
+                            }
+                        }
+                        last_seq = Some(seq);
+                        let n = unsafe {
+                            opus_decode(
+                                dec,
+                                b.as_ptr(),
+                                b.len() as i32,
+                                pcm.as_mut_ptr(),
+                                pcm.len() as c_int,
+                                0,
+                            )
+                        };
                         if n > 0 {
                             push(&pcm[..n as usize]);
                         }
@@ -214,8 +329,16 @@ pub fn spawn(sink: String, hub: Arc<Hub>) -> mpsc::Sender<MicMsg> {
                     }
                     MicMsg::Stop(id) if owner == Some(id) => {
                         owner = None;
+                        last_seq = None;
                         let (dropped, underruns) = reset();
-                        log::info!("microphone off (client {id}, {:.1} s, {} ms dropped, {underruns} underruns)", since.elapsed().as_secs_f64(), dropped * 1000 / RATE as usize);
+                        #[cfg(target_os = "macos")]
+                        let _ = active_tx.send(false);
+                        tell(id, false);
+                        log::info!(
+                            "microphone off (client {id}, {:.1} s, {} ms dropped, {underruns} underruns)",
+                            since.elapsed().as_secs_f64(),
+                            dropped * 1000 / RATE as usize
+                        );
                     }
                     _ => {}
                 }
@@ -223,4 +346,83 @@ pub fn spawn(sink: String, hub: Arc<Hub>) -> mpsc::Sender<MicMsg> {
         })
         .unwrap();
     tx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mic_frame_encode_decode_roundtrip_and_wrap() {
+        for seq in [0u16, 1, 0x1234, u16::MAX] {
+            let payload = [0xde, 0xad, 0xbe, 0xef];
+            let frame = encode_mic_frame(seq, &payload);
+            assert_eq!(frame[0], MIC_FRAME_TAG);
+            assert_eq!(&frame[1..3], &seq.to_be_bytes());
+            let (decoded_seq, decoded_payload) = decode_mic_frame(&frame).expect("valid frame");
+            assert_eq!(decoded_seq, seq);
+            assert_eq!(decoded_payload, &payload);
+        }
+        assert!(decode_mic_frame(&[]).is_none());
+        assert!(decode_mic_frame(&[MIC_FRAME_TAG, 0, 1]).is_none(), "empty payload rejected");
+        assert!(decode_mic_frame(&[0x02, 0, 1, 0xaa]).is_none(), "wrong tag rejected");
+    }
+
+    #[test]
+    fn mic_command_parsing() {
+        assert_eq!(parse_mic_command("mc", "1"), Some(true));
+        assert_eq!(parse_mic_command("mc", "0"), Some(false));
+        assert_eq!(parse_mic_command("mi", "1"), Some(true));
+        assert_eq!(parse_mic_command("mi", "0"), Some(false));
+        assert_eq!(parse_mic_command("mc", "2"), None);
+        assert_eq!(parse_mic_command("au", "1"), None);
+    }
+
+    #[test]
+    fn queue_prefill_playback_underrun_and_clear() {
+        let mut q = Queue::default();
+        let mut out = vec![99i16; FRAME];
+
+        // Below PREFILL (2 * FRAME): outputs silence.
+        q.push(&vec![7i16; FRAME]);
+        q.pop_frame(&mut out);
+        assert!(out.iter().all(|&s| s == 0));
+        assert_eq!(q.underruns(), 0);
+        assert_eq!(q.len(), FRAME);
+
+        // Reaching PREFILL starts playback.
+        q.push(&vec![11i16; FRAME]);
+        q.pop_frame(&mut out);
+        assert!(out.iter().all(|&s| s == 7));
+        q.pop_frame(&mut out);
+        assert!(out.iter().all(|&s| s == 11));
+        assert_eq!(q.underruns(), 0);
+
+        // Running dry mid-stream records an underrun and outputs silence.
+        q.pop_frame(&mut out);
+        assert!(out.iter().all(|&s| s == 0));
+        assert_eq!(q.underruns(), 1);
+
+        // Clear resets queue and returns stats.
+        q.push(&vec![5i16; FRAME]);
+        let (dropped, underruns) = q.clear();
+        assert_eq!(dropped, 0);
+        assert_eq!(underruns, 1);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn queue_overflow_drops_oldest_samples() {
+        let mut q = Queue::default();
+        // Push 8 frames (MAX_QUEUED is 6 frames); frames 0 and 1 should be dropped.
+        for i in 0..8i16 {
+            q.push(&vec![i + 1; FRAME]);
+        }
+        assert_eq!(q.len(), MAX_QUEUED);
+        assert_eq!(q.dropped(), 2 * FRAME);
+
+        let mut out = vec![0i16; FRAME];
+        q.pop_frame(&mut out);
+        assert!(out.iter().all(|&s| s == 3), "oldest 2 frames were dropped");
+    }
 }

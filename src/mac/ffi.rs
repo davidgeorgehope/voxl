@@ -392,5 +392,6 @@ extern "C" {
         packets: *const c_void,
     ) -> OSStatus;
     pub fn AudioQueueStart(queue: AudioQueueRef, start: *const c_void) -> OSStatus;
+    pub fn AudioQueueStop(queue: AudioQueueRef, immediate: bool) -> OSStatus;
     pub fn AudioQueueDispose(queue: AudioQueueRef, immediate: bool) -> OSStatus;
 }

@@ -86,7 +86,8 @@ Desktop (this Mac's screen):
   --audio-bitrate               Opus bitrate (default 128000)
   --microphone-enabled          the browser's microphone into the Mac
                                 (default false)
-  --microphone-device           output device to play it into (default: the
+  --mic-device, --microphone-device
+                                output device to play it into (default: the
                                 first loopback device found)
   --enable-resize               the display follows the viewer's window
                                 (default false)

@@ -1,17 +1,25 @@
-//! Microphone sink on macOS. macOS has no built-in virtual microphone, so the browser's
+//! Microphone sink on macOS. macOS has no built-in virtual microphone, so the client's
 //! microphone is played into an output device that loops back to an input of the same
 //! name, such as BlackHole (`brew install blackhole-2ch`); apps then record from that
 //! input. The device's clock paces playback through an AudioQueue, which takes 20 ms
-//! frames from the same jitter queue as the Linux FIFO writer.
+//! frames from the same jitter queue as the Linux FIFO writer. The AudioQueue is started
+//! only while a client actively holds the mic and torn down cleanly on stop/disconnect.
 
 use super::ffi::*;
 use crate::mic::{next_frame, Queue, FRAME, RATE};
 use parking_lot::Mutex;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
-/// Names of loopback devices picked when --microphone-device isn't given.
-const LOOPBACK: &[&str] = &["BlackHole", "Loopback", "VB-Cable", "Soundflower"];
+/// Names of loopback devices picked when --mic-device / --microphone-device isn't given.
+const LOOPBACK: &[&str] = &[
+    "BlackHole 2ch",
+    "BlackHole 16ch",
+    "BlackHole",
+    "Loopback",
+    "VB-Cable",
+    "Soundflower",
+];
 
 /// Output devices as (name, UID).
 fn output_devices() -> Vec<(String, String)> {
@@ -91,32 +99,48 @@ fn output_devices() -> Vec<(String, String)> {
     out
 }
 
-/// The UID of the output device to play the microphone into: the one named (exactly
-/// or by prefix), else the first loopback device found. None turns the mic off.
-pub fn find_device(name: Option<&str>) -> Option<String> {
-    let devs = output_devices();
+/// Pure device selector: exact match, prefix match, or first known virtual loopback device.
+pub fn select_device<'a>(
+    devs: &'a [(String, String)],
+    name: Option<&str>,
+) -> Option<(&'a str, &'a str)> {
     let pick = match name {
         Some(n) => devs
             .iter()
             .find(|(d, _)| d == n)
             .or_else(|| devs.iter().find(|(d, _)| d.starts_with(n))),
-        None => devs
+        None => LOOPBACK
             .iter()
-            .find(|(d, _)| LOOPBACK.iter().any(|l| d.contains(l))),
+            .find_map(|l| devs.iter().find(|(d, _)| d.contains(l))),
     };
-    match pick {
+    pick.map(|(d, uid)| (d.as_str(), uid.as_str()))
+}
+
+/// Returns `(name, UID)` of the output device to play the microphone into: the one named
+/// (exactly or by prefix), else the first loopback device found. `None` turns the mic off
+/// cleanly without failing server startup.
+pub fn find_device(name: Option<&str>) -> Option<(String, String)> {
+    let devs = output_devices();
+    match select_device(&devs, name) {
         Some((d, uid)) => {
-            log::info!("microphone: playing into \"{d}\"; apps record from its input");
-            Some(uid.clone())
+            log::info!("microphone: ready on \"{d}\"; apps record from its input");
+            Some((d.to_string(), uid.to_string()))
         }
         None => {
-            log::warn!(
-                "microphone off: no {} (install a loopback device, e.g. `brew install blackhole-2ch`, \
-                 or pick one with --microphone-device). Output devices: {}",
-                name.map(|n| format!("output device \"{n}\""))
-                    .unwrap_or_else(|| "loopback output device".into()),
-                devs.iter().map(|d| format!("\"{}\"", d.0)).collect::<Vec<_>>().join(", ")
-            );
+            if name.is_some() {
+                log::warn!(
+                    "microphone off: no output device matching {:?}. Output devices: {}",
+                    name,
+                    devs.iter()
+                        .map(|d| format!("\"{}\"", d.0))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            } else {
+                log::info!(
+                    "microphone off: no virtual loopback output device found (install e.g. `brew install blackhole-2ch`, or pass --mic-device)"
+                );
+            }
             None
         }
     }
@@ -142,64 +166,129 @@ extern "C" fn refill(user: *mut c_void, aq: AudioQueueRef, buf: *mut AudioQueueB
     }
 }
 
-/// Plays the microphone queue into the device with UID `uid`, forever.
-pub fn play(uid: &str, queue: Arc<Mutex<Queue>>) {
-    let fmt = AudioStreamBasicDescription {
-        mSampleRate: RATE as f64,
-        mFormatID: kAudioFormatLinearPCM,
-        mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-        mBytesPerPacket: 2,
-        mFramesPerPacket: 1,
-        mBytesPerFrame: 2,
-        mChannelsPerFrame: 1,
-        mBitsPerChannel: 16,
-        mReserved: 0,
-    };
-    // Lives as long as the queue, which runs until voxl exits.
-    let ctx = Box::into_raw(Box::new(Ctx {
-        queue,
-        frame: vec![0; FRAME],
-    }));
-    unsafe {
-        let mut aq: AudioQueueRef = std::ptr::null_mut();
-        let st = AudioQueueNewOutput(
-            &fmt,
-            refill,
-            ctx as *mut c_void,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            &mut aq,
-        );
-        if st != 0 {
-            log::error!("microphone: AudioQueueNewOutput failed ({st})");
-            drop(Box::from_raw(ctx));
-            return;
-        }
-        let uid = objc2_core_foundation::CFString::from_str(uid);
-        let uid_ref: CFStringRef = &*uid as *const _ as CFStringRef;
-        let st = AudioQueueSetProperty(
-            aq,
-            kAudioQueueProperty_CurrentDevice,
-            &uid_ref as *const _ as *const c_void,
-            std::mem::size_of::<CFStringRef>() as u32,
-        );
-        if st != 0 {
-            log::error!("microphone: cannot select the output device ({st})");
-            AudioQueueDispose(aq, true);
-            drop(Box::from_raw(ctx));
-            return;
-        }
-        // Three 20 ms buffers: 40-60 ms between the jitter queue and the device.
-        for _ in 0..3 {
-            let mut b: *mut AudioQueueBuffer = std::ptr::null_mut();
-            if AudioQueueAllocateBuffer(aq, (FRAME * 2) as u32, &mut b) == 0 && !b.is_null() {
-                refill(ctx as *mut c_void, aq, b);
+struct ActiveOutput {
+    aq: AudioQueueRef,
+    ctx: *mut Ctx,
+}
+
+impl ActiveOutput {
+    fn start(uid: &str, queue: Arc<Mutex<Queue>>) -> Option<Self> {
+        let fmt = AudioStreamBasicDescription {
+            mSampleRate: RATE as f64,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 2,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 2,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 16,
+            mReserved: 0,
+        };
+        let ctx = Box::into_raw(Box::new(Ctx {
+            queue,
+            frame: vec![0; FRAME],
+        }));
+        unsafe {
+            let mut aq: AudioQueueRef = std::ptr::null_mut();
+            let st = AudioQueueNewOutput(
+                &fmt,
+                refill,
+                ctx as *mut c_void,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                &mut aq,
+            );
+            if st != 0 {
+                log::error!("microphone: AudioQueueNewOutput failed ({st})");
+                drop(Box::from_raw(ctx));
+                return None;
             }
+            let uid = objc2_core_foundation::CFString::from_str(uid);
+            let uid_ref: CFStringRef = &*uid as *const _ as CFStringRef;
+            let st = AudioQueueSetProperty(
+                aq,
+                kAudioQueueProperty_CurrentDevice,
+                &uid_ref as *const _ as *const c_void,
+                std::mem::size_of::<CFStringRef>() as u32,
+            );
+            if st != 0 {
+                log::error!("microphone: cannot select the output device ({st})");
+                AudioQueueDispose(aq, true);
+                drop(Box::from_raw(ctx));
+                return None;
+            }
+            // Three 20 ms buffers: 40-60 ms between the jitter queue and the device.
+            for _ in 0..3 {
+                let mut b: *mut AudioQueueBuffer = std::ptr::null_mut();
+                if AudioQueueAllocateBuffer(aq, (FRAME * 2) as u32, &mut b) == 0 && !b.is_null() {
+                    refill(ctx as *mut c_void, aq, b);
+                }
+            }
+            let st = AudioQueueStart(aq, std::ptr::null());
+            if st != 0 {
+                log::error!("microphone: AudioQueueStart failed ({st})");
+                AudioQueueDispose(aq, true);
+                drop(Box::from_raw(ctx));
+                return None;
+            }
+            Some(Self { aq, ctx })
         }
-        let st = AudioQueueStart(aq, std::ptr::null());
-        if st != 0 {
-            log::error!("microphone: AudioQueueStart failed ({st})");
+    }
+
+    fn stop(self) {
+        unsafe {
+            let _ = AudioQueueStop(self.aq, true);
+            // AudioQueueDispose(..., true) synchronously guarantees no further callbacks.
+            let _ = AudioQueueDispose(self.aq, true);
+            drop(Box::from_raw(self.ctx));
         }
+    }
+}
+
+/// Starts the CoreAudio output stream into `uid` when `active_rx` receives `true`
+/// and tears it down cleanly when `active_rx` receives `false` or disconnects.
+pub fn play(uid: &str, queue: Arc<Mutex<Queue>>, active_rx: mpsc::Receiver<bool>) {
+    let mut output: Option<ActiveOutput> = None;
+    while let Ok(active) = active_rx.recv() {
+        if active {
+            if output.is_none() {
+                output = ActiveOutput::start(uid, queue.clone());
+            }
+        } else if let Some(out) = output.take() {
+            out.stop();
+            queue.lock().clear();
+        }
+    }
+    if let Some(out) = output.take() {
+        out.stop();
+        queue.lock().clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_device_prefers_exact_prefix_or_known_loopback() {
+        let devs = vec![
+            ("Mac mini Speakers".into(), "uid-speakers".into()),
+            ("BlackHole 2ch".into(), "uid-bh2".into()),
+            ("VB-Cable".into(), "uid-vbc".into()),
+        ];
+        assert_eq!(select_device(&devs, None), Some(("BlackHole 2ch", "uid-bh2")));
+        assert_eq!(
+            select_device(&devs, Some("VB-Cable")),
+            Some(("VB-Cable", "uid-vbc"))
+        );
+        assert_eq!(
+            select_device(&devs, Some("BlackHole")),
+            Some(("BlackHole 2ch", "uid-bh2"))
+        );
+        assert_eq!(select_device(&devs, Some("Missing")), None);
+
+        let builtin_only = vec![("Mac mini Speakers".into(), "uid-speakers".into())];
+        assert_eq!(select_device(&builtin_only, None), None);
     }
 }
