@@ -218,6 +218,7 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
     if let Some(c) = s.hub.cursor.lock().clone() {
         client.send(Out::Bin(c));
     }
+    let writer_client = client.clone();
     let writer = tokio::spawn(async move {
         let dbg = std::env::var("VOXL_DEBUG_MARKER").is_ok();
         while let Some(m) = rx.recv().await {
@@ -225,6 +226,10 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
             let big = matches!(&m, Out::Bin(b) if b.len() > 2000);
             let msg = match m {
                 Out::Bin(b) => Message::Binary(b),
+                Out::Audio(b) => {
+                    writer_client.on_audio_dequeued();
+                    Message::Binary(b)
+                }
                 Out::Text(t) => Message::Text(t.into()),
             };
             if sink.send(msg).await.is_err() {
@@ -702,5 +707,68 @@ mod tests {
         assert!(favicon(Some(dir.join("icon.txt").to_str().unwrap())).is_err());
         assert!(favicon(Some(dir.join("missing.ico").to_str().unwrap())).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn audio_opt_in_and_opt_out_work_including_read_only() {
+        for read_only in [false, true] {
+            let hub = Hub::new();
+            let s = AppState {
+                hub: hub.clone(),
+                audio: true,
+                epoch: Instant::now(),
+                files: Arc::new(crate::files::Files {
+                    root: std::env::temp_dir(),
+                    upload: false,
+                    download: false,
+                    default_dir: String::new(),
+                    max_upload_bytes: 0,
+                }),
+                mic: None,
+                resize: false,
+                read_only,
+                recorder: crate::record::Recorder::new(hub.clone(), Duration::from_secs(1)),
+                index: Bytes::new(),
+                favicon: Bytes::new(),
+                favicon_type: "image/x-icon",
+            };
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let client = hub.add_client(tx);
+            let mut rtts = Default::default();
+            assert!(!client.audio.load(Ordering::Relaxed));
+            handle_text(&s, &client, "au,1", &mut rtts);
+            assert!(client.audio.load(Ordering::Relaxed));
+            handle_text(&s, &client, "au,0", &mut rtts);
+            assert!(!client.audio.load(Ordering::Relaxed));
+        }
+    }
+
+    #[test]
+    fn audio_opt_in_ignored_when_server_audio_disabled() {
+        let hub = Hub::new();
+        let s = AppState {
+            hub: hub.clone(),
+            audio: false,
+            epoch: Instant::now(),
+            files: Arc::new(crate::files::Files {
+                root: std::env::temp_dir(),
+                upload: false,
+                download: false,
+                default_dir: String::new(),
+                max_upload_bytes: 0,
+            }),
+            mic: None,
+            resize: false,
+            read_only: false,
+            recorder: crate::record::Recorder::new(hub.clone(), Duration::from_secs(1)),
+            index: Bytes::new(),
+            favicon: Bytes::new(),
+            favicon_type: "image/x-icon",
+        };
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let client = hub.add_client(tx);
+        let mut rtts = Default::default();
+        handle_text(&s, &client, "au,1", &mut rtts);
+        assert!(!client.audio.load(Ordering::Relaxed));
     }
 }

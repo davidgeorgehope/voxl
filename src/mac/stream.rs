@@ -66,7 +66,7 @@ unsafe impl<T> Send for SendBox<T> {}
 pub struct Stream {
     stream: SendBox<Retained<SCStream>>,
     _output: SendBox<Retained<Output>>,
-    _queue: SendBox<dispatch2::DispatchRetained<DispatchQueue>>,
+    _queues: Vec<SendBox<dispatch2::DispatchRetained<DispatchQueue>>>,
     /// Set when ScreenCaptureKit ends the stream (display gone, permission revoked).
     pub stopped: Arc<AtomicBool>,
     /// Set once stopCapture has been sent, so a failed start that was torn down
@@ -181,12 +181,14 @@ fn stop_failed_start(stream: &SCStream) {
     let _ = rx.recv_timeout(Duration::from_secs(2));
 }
 
-/// Starts capturing `display` with the outputs in `types`; `configure` sets up the
-/// stream configuration and `handler` gets every sample buffer, on a capture queue.
+/// Starts capturing `display` with required outputs in `types` and best-effort
+/// `optional_types` (each optional output gets its own serial dispatch queue and
+/// logs a warning instead of failing capture if ScreenCaptureKit refuses it).
 pub fn start(
     display: u32,
     name: &str,
     types: &[SCStreamOutputType],
+    optional_types: &[SCStreamOutputType],
     configure: impl FnOnce(&SCStreamConfiguration),
     handler: impl Fn(CMSampleBufferRef, SCStreamOutputType) + Send + Sync + 'static,
 ) -> Result<Stream, String> {
@@ -194,6 +196,7 @@ pub fn start(
     let stopped = Arc::new(AtomicBool::new(false));
     let output = Output::new(Box::new(handler), stopped.clone());
     let queue = DispatchQueue::new(&format!("voxl.{name}"), None);
+    let mut queues = Vec::with_capacity(1 + optional_types.len());
     let stream = unsafe {
         let filter = SCContentFilter::initWithDisplay_excludingWindows(
             SCContentFilter::alloc(),
@@ -217,8 +220,23 @@ pub fn start(
                 )
                 .map_err(|e| format!("adding a stream output: {}", e.localizedDescription()))?;
         }
+        for (i, &ty) in optional_types.iter().enumerate() {
+            let opt_q = DispatchQueue::new(&format!("voxl.{name}.opt{i}"), None);
+            match stream.addStreamOutput_type_sampleHandlerQueue_error(
+                ProtocolObject::from_ref(&*output),
+                ty,
+                Some(&opt_q),
+            ) {
+                Ok(()) => queues.push(SendBox(opt_q)),
+                Err(e) => log::warn!(
+                    "optional ScreenCaptureKit output {ty:?} failed ({}); continuing without it",
+                    e.localizedDescription()
+                ),
+            }
+        }
         stream
     };
+    queues.push(SendBox(queue));
     let (tx, rx) = mpsc::channel::<Option<String>>();
     let done = block2::RcBlock::new(move |err: *mut NSError| {
         let _ = tx.send(unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string()));
@@ -247,7 +265,7 @@ pub fn start(
     Ok(Stream {
         stream: SendBox(stream),
         _output: SendBox(output),
-        _queue: SendBox(queue),
+        _queues: queues,
         stopped,
         stop_sent: AtomicBool::new(false),
     })
@@ -307,7 +325,7 @@ pub fn start_window(
     Ok(Stream {
         stream: SendBox(stream),
         _output: SendBox(output),
-        _queue: SendBox(queue),
+        _queues: vec![SendBox(queue)],
         stopped,
         stop_sent: AtomicBool::new(false),
     })
