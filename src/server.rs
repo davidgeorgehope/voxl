@@ -289,6 +289,8 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
     if let Some(tx) = &s.mic {
         let _ = tx.send(crate::mic::MicMsg::Stop(client.id));
     }
+    #[cfg(target_os = "macos")]
+    crate::mac::window_stream::on_disconnect(client.id);
     s.hub.remove_client(client.id);
     log::info!("client {} disconnected", client.id);
 }
@@ -300,7 +302,7 @@ fn num<T: std::str::FromStr>(it: &mut std::str::Split<'_, char>) -> Option<T> {
 /// Commands a --read-only viewer may send: acks, video and audio on/off, keyframe
 /// requests and ping replies. Everything else acts on the desktop (input, clipboard,
 /// microphone, resizing) and is dropped. The web client keeps the same list.
-const READ_ONLY_COMMANDS: &[&str] = &["a", "v", "au", "kf", "po", "cd", "cl"];
+const READ_ONLY_COMMANDS: &[&str] = &["a", "v", "au", "kf", "po", "cd", "cl", "wl", "wm"];
 
 fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collections::VecDeque<u32>) {
     let (cmd, rest) = t.split_once(',').unwrap_or((t, ""));
@@ -325,6 +327,12 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
         }
         "m" => {
             if let (Some(x), Some(y)) = (num(&mut it), num(&mut it)) {
+                #[cfg(target_os = "macos")]
+                if let Some(m) = *c.window_mapping.lock() {
+                    let (gx, gy) = m.map_stream_to_global(x, y);
+                    input(InputEvent::MovePoint { x: gx, y: gy });
+                    return;
+                }
                 input(InputEvent::Move { x, y });
             }
         }
@@ -343,6 +351,15 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
         }
         "sp" => {
             if let (Some(dx), Some(dy)) = (num::<f64>(&mut it), num::<f64>(&mut it)) {
+                #[cfg(target_os = "macos")]
+                if let Some(m) = *c.window_mapping.lock() {
+                    input(InputEvent::ScrollPxScaled {
+                        dx,
+                        dy,
+                        scale: m.scroll_scale(),
+                    });
+                    return;
+                }
                 input(InputEvent::ScrollPx { dx, dy });
             }
         }
@@ -379,8 +396,8 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
             }
         }
         // sz,w,h: the desktop size this client's window wants (dynamic resolution).
-        // The latest request wins; the video thread clamps it and applies it.
-        "sz" if s.resize => {
+        // Ignored while this client is in single-window mode so desktop resolution never changes.
+        "sz" if s.resize && !c.window_mode.load(Ordering::Relaxed) => {
             if let (Some(w), Some(h), Some(max)) = (
                 num::<u32>(&mut it),
                 num::<u32>(&mut it),
@@ -412,6 +429,10 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
             }
             log::info!("client {} asked for [{rest}]: sending {}", c.id, pick.name());
             c.send(Out::Text(format!("{{\"t\":\"codec\",\"c\":\"{}\"}}", pick.name())));
+            #[cfg(target_os = "macos")]
+            if c.window_mode.load(Ordering::Relaxed) {
+                crate::mac::window_stream::wake(c.id);
+            }
             s.hub.wake();
         }
         // vd,W,H,scale: put up a virtual display of W x H pixels (scale 2: HiDPI) for this
@@ -447,7 +468,53 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
         "kf" => {
             c.started.store(false, Ordering::Relaxed);
             c.needs_keyframe.store(true, Ordering::Relaxed);
+            #[cfg(target_os = "macos")]
+            if c.window_mode.load(Ordering::Relaxed) {
+                crate::mac::window_stream::wake(c.id);
+            }
             s.hub.wake();
+        }
+        // Single-app window mode (--window-mode, macOS, default off):
+        // wl -> list windows; wm,<id|follow|0> -> pin/follow/exit; wr,<1[,w,h]|0> -> AX auto-resize.
+        "wl" | "wm" | "wr" if s.hub.window_mode_enabled.load(Ordering::Relaxed) => {
+            #[cfg(target_os = "macos")]
+            if let Some(wcmd) = crate::window_mode::parse_window_command(cmd, rest) {
+                use crate::window_mode::{WindowCommand, WindowTarget};
+                match wcmd {
+                    WindowCommand::List => crate::mac::window_stream::list(c.clone()),
+                    WindowCommand::Pin(id) => crate::mac::window_stream::enter(
+                        s.hub.clone(),
+                        c.clone(),
+                        WindowTarget::Pin(id),
+                        s.read_only,
+                    ),
+                    WindowCommand::Follow => crate::mac::window_stream::enter(
+                        s.hub.clone(),
+                        c.clone(),
+                        WindowTarget::Follow,
+                        s.read_only,
+                    ),
+                    WindowCommand::Exit => {
+                        crate::mac::window_stream::exit(s.hub.clone(), c.clone())
+                    }
+                    WindowCommand::ResizeOn(sz) => crate::mac::window_stream::set_resize(
+                        s.hub.clone(),
+                        c.clone(),
+                        true,
+                        sz,
+                        s.read_only,
+                    ),
+                    WindowCommand::ResizeOff => crate::mac::window_stream::set_resize(
+                        s.hub.clone(),
+                        c.clone(),
+                        false,
+                        None,
+                        s.read_only,
+                    ),
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = crate::window_mode::parse_window_command(cmd, rest);
         }
         "po" => {
             if let Some(sent) = num::<u64>(&mut it) {

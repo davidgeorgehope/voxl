@@ -64,6 +64,9 @@ impl Drop for Frame {
 pub struct PixBuf(CVPixelBufferRef);
 unsafe impl Send for PixBuf {}
 impl PixBuf {
+    pub unsafe fn from_retained(pb: CVPixelBufferRef) -> Self {
+        PixBuf(pb)
+    }
     pub fn ptr(&self) -> CVPixelBufferRef {
         self.0
     }

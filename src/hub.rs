@@ -70,6 +70,11 @@ pub struct Client {
     pub delay: Mutex<DelayEst>,
     /// `Codec` as u8.
     pub codec: AtomicU8,
+    /// True while this client receives a dedicated single-window stream (`--window-mode`),
+    /// excluding it from the shared desktop broadcast.
+    pub window_mode: AtomicBool,
+    /// Pointer/scroll coordinate mapping while in single-window mode.
+    pub window_mapping: Mutex<Option<crate::window_mode::WindowMapping>>,
 }
 
 /// Send->ack delay tracking: `base` is the (slowly expiring) minimum, the excess over
@@ -309,6 +314,10 @@ pub struct Hub {
     pub vd_req: Mutex<Option<(u64, u32, u32, bool)>>,
     /// `vd_req` changed; the video thread applies it.
     pub vd_dirty: AtomicBool,
+    /// `--window-mode` enabled (macOS, default off).
+    pub window_mode_enabled: AtomicBool,
+    /// VideoConfig cloned for per-client window streams.
+    pub window_video_cfg: Mutex<Option<crate::video::VideoConfig>>,
 }
 
 impl Hub {
@@ -334,6 +343,8 @@ impl Hub {
             vd_enabled: AtomicBool::new(false),
             vd_req: Mutex::new(None),
             vd_dirty: AtomicBool::new(false),
+            window_mode_enabled: AtomicBool::new(false),
+            window_video_cfg: Mutex::new(None),
         })
     }
 
@@ -366,6 +377,8 @@ impl Hub {
                 queue_ms: 0.0,
             }),
             codec: AtomicU8::new(Codec::H264 as u8),
+            window_mode: AtomicBool::new(false),
+            window_mapping: Mutex::new(None),
         });
         self.clients.lock().push(c.clone());
         c
@@ -387,7 +400,7 @@ impl Hub {
         self.clients
             .lock()
             .iter()
-            .filter(|c| c.video.load(Ordering::Relaxed))
+            .filter(|c| c.video.load(Ordering::Relaxed) && !c.window_mode.load(Ordering::Relaxed))
             .cloned()
             .collect()
     }
@@ -416,6 +429,9 @@ impl Hub {
     pub fn restart_clients(&self) {
         let hello = self.hello();
         for c in self.clients.lock().iter() {
+            if c.window_mode.load(Ordering::Relaxed) {
+                continue;
+            }
             c.inflight.lock().clear();
             c.started.store(false, Ordering::Relaxed);
             c.needs_keyframe.store(true, Ordering::Relaxed);

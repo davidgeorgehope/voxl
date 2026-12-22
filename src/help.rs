@@ -94,6 +94,8 @@ Desktop (this Mac's screen):
                                 capture scale)
   --read-only                   viewers only watch (default false)
   --scroll-px-per-notch         pixels one wheel notch scrolls (default 180)
+  --window-mode                 allow clients to stream a single app window at
+                                native sharpness (wl/wm/wr; default false)
 ";
 
 #[cfg(windows)]

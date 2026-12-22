@@ -10,7 +10,7 @@ use objc2_core_media::CMSampleBuffer;
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCDisplay, SCShareableContent, SCStream, SCStreamConfiguration,
-    SCStreamDelegate, SCStreamOutput, SCStreamOutputType,
+    SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -113,7 +113,7 @@ fn set_waiting(on: bool, what: &str) {
 /// request is outstanding: while an earlier one is unanswered, callers keep waiting on
 /// it instead of sending a new one, so a pending consent alert never gets duplicates.
 /// Never gives up on a slow reply; errors are only ScreenCaptureKit's own.
-fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
+pub(crate) fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
     let mut pending = PENDING_SHARE.lock().unwrap_or_else(|e| e.into_inner());
     if pending.is_none() {
         let (tx, rx) = mpsc::channel::<ShareReply>();
@@ -244,6 +244,66 @@ pub fn start(
         }
     }
     set_waiting(false, "the capture start");
+    Ok(Stream {
+        stream: SendBox(stream),
+        _output: SendBox(output),
+        _queue: SendBox(queue),
+        stopped,
+        stop_sent: AtomicBool::new(false),
+    })
+}
+
+/// Starts capturing a single desktop-independent window (`--window-mode`).
+/// Uses `SCContentFilter::initWithDesktopIndependentWindow` so the client receives
+/// only that window at native sharpness; dropping the returned `Stream` stops it
+/// and waits for `stopCaptureWithCompletionHandler` so zero `replayd` streams leak.
+pub fn start_window(
+    window: &SCWindow,
+    name: &str,
+    configure: impl FnOnce(&SCStreamConfiguration),
+    handler: impl Fn(CMSampleBufferRef, SCStreamOutputType) + Send + Sync + 'static,
+) -> Result<Stream, String> {
+    let stopped = Arc::new(AtomicBool::new(false));
+    let output = Output::new(Box::new(handler), stopped.clone());
+    let queue = DispatchQueue::new(&format!("voxl.{name}"), None);
+    let stream = unsafe {
+        let filter = SCContentFilter::initWithDesktopIndependentWindow(
+            SCContentFilter::alloc(),
+            window,
+        );
+        let cfg = SCStreamConfiguration::new();
+        configure(&cfg);
+        let stream = SCStream::initWithFilter_configuration_delegate(
+            SCStream::alloc(),
+            &filter,
+            &cfg,
+            Some(ProtocolObject::from_ref(&*output)),
+        );
+        stream
+            .addStreamOutput_type_sampleHandlerQueue_error(
+                ProtocolObject::from_ref(&*output),
+                SCStreamOutputType::Screen,
+                Some(&queue),
+            )
+            .map_err(|e| format!("adding a window stream output: {}", e.localizedDescription()))?;
+        stream
+    };
+    let (tx, rx) = mpsc::channel::<Option<String>>();
+    let done = block2::RcBlock::new(move |err: *mut NSError| {
+        let _ = tx.send(unsafe { err.as_ref() }.map(|e| e.localizedDescription().to_string()));
+    });
+    unsafe { stream.startCaptureWithCompletionHandler(Some(&done)) };
+    match rx.recv_timeout(REPLY_WAIT) {
+        Ok(None) => {}
+        Ok(Some(e)) => {
+            stop_failed_start(&stream);
+            return Err(format!("starting window capture: {e}"));
+        }
+        Err(_) => {
+            stop_failed_start(&stream);
+            return Err("starting window capture timed out".into());
+        }
+    }
     Ok(Stream {
         stream: SendBox(stream),
         _output: SendBox(output),

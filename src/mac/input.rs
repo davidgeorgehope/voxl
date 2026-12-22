@@ -13,6 +13,11 @@ pub enum InputEvent {
         x: i32,
         y: i32,
     },
+    /// Pointer move directly in global macOS CGEvent points (used by --window-mode).
+    MovePoint {
+        x: f64,
+        y: f64,
+    },
     Button {
         button: u8,
         down: bool,
@@ -26,6 +31,12 @@ pub enum InputEvent {
     ScrollPx {
         dx: f64,
         dy: f64,
+    },
+    /// Precise scroll with explicit points-per-pixel scale (used by --window-mode).
+    ScrollPxScaled {
+        dx: f64,
+        dy: f64,
+        scale: f64,
     },
     Key {
         keysym: u32,
@@ -256,6 +267,19 @@ impl Injector {
                 };
                 self.mouse(ty, b);
             }
+            InputEvent::MovePoint { x, y } => {
+                self.pos = CGPoint { x, y };
+                let (ty, b) = if self.buttons[1] {
+                    (kCGEventLeftMouseDragged, 0)
+                } else if self.buttons[3] {
+                    (kCGEventRightMouseDragged, 1)
+                } else if self.buttons[2] {
+                    (kCGEventOtherMouseDragged, 2)
+                } else {
+                    (kCGEventMouseMoved, 0)
+                };
+                self.mouse(ty, b);
+            }
             InputEvent::Button { button, down } => {
                 let b = button as usize;
                 if b >= self.buttons.len() || self.buttons[b] == down {
@@ -298,12 +322,15 @@ impl Injector {
                 };
                 self.post(e);
             }
-            InputEvent::ScrollPx { dx, dy } => {
-                // Desktop pixels -> points; macOS scrolls content down for positive values.
-                let k = super::GEOMETRY
-                    .lock()
-                    .map(|g| 1.0 / g.scale())
-                    .unwrap_or(1.0);
+            InputEvent::ScrollPx { dx, dy } | InputEvent::ScrollPxScaled { dx, dy, .. } => {
+                // Desktop/window pixels -> points; macOS scrolls content down for positive values.
+                let k = match ev {
+                    InputEvent::ScrollPxScaled { scale, .. } => scale,
+                    _ => super::GEOMETRY
+                        .lock()
+                        .map(|g| 1.0 / g.scale())
+                        .unwrap_or(1.0),
+                };
                 self.scroll_acc.0 -= dx * k;
                 self.scroll_acc.1 -= dy * k;
                 let (x, y) = (self.scroll_acc.0.trunc(), self.scroll_acc.1.trunc());

@@ -51,6 +51,7 @@ extern "C" {
     pub fn CFDataGetBytePtr(d: CFDataRef) -> *const u8;
     pub fn CFDataGetLength(d: CFDataRef) -> isize;
     pub fn CFStringGetCString(s: CFStringRef, buf: *mut c_char, size: isize, enc: u32) -> bool;
+    pub fn CFStringCreateWithCString(alloc: CFTypeRef, s: *const c_char, enc: u32) -> CFStringRef;
     pub fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> bool;
 }
 pub const kCFNumberSInt64Type: isize = 4;
@@ -198,7 +199,25 @@ pub const kCGBitmapByteOrder32Big: u32 = 4 << 12;
 extern "C" {
     pub fn AXIsProcessTrusted() -> bool;
     pub fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    pub fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    pub fn AXUIElementCopyAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: *mut CFTypeRef,
+    ) -> i32;
+    pub fn AXUIElementSetAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> i32;
+    pub fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> i32;
+    pub fn AXValueCreate(the_type: u32, value_ptr: *const c_void) -> AXValueRef;
+    pub fn AXValueGetValue(value: AXValueRef, the_type: u32, value_ptr: *mut c_void) -> bool;
 }
+pub type AXUIElementRef = *mut c_void;
+pub type AXValueRef = *mut c_void;
+pub const kAXValueCGPointType: u32 = 1;
+pub const kAXValueCGSizeType: u32 = 2;
 
 #[link(name = "CoreVideo", kind = "framework")]
 extern "C" {

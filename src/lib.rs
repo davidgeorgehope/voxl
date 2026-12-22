@@ -33,6 +33,7 @@ mod screen;
 mod server;
 mod video;
 mod wait;
+mod window_mode;
 #[cfg(windows)]
 mod win;
 
@@ -223,6 +224,7 @@ async fn serve(a: HashMap<String, String>) {
     #[cfg(windows)]
     let default_scale = win::dpi_scale();
     let resize_scale = range_max(a.get("resize-scale"), default_scale);
+    *hub.window_video_cfg.lock() = Some(vcfg.clone());
     if let Err(e) = video::spawn(vcfg, hub.clone(), screen) {
         log::error!("video init failed: {e}");
         std::process::exit(1);
@@ -332,6 +334,18 @@ async fn serve(a: HashMap<String, String>) {
         if !read_only && truthy(a.get("virtual-display"), false) && mac::vdisplay::available() {
             hub.vd_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
             extra.insert("vd".into(), true.into());
+        }
+        // --window-mode (macOS, default off): per-client single-app window stream (wl/wm/wr).
+        #[cfg(target_os = "macos")]
+        if truthy(a.get("window-mode"), false) {
+            hub.window_mode_enabled
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            extra.insert("windows".into(), true.into());
+            extra.insert("ax".into(), mac::windows::ax_trusted().into());
+            log::info!(
+                "window mode enabled (AX trusted: {})",
+                mac::windows::ax_trusted()
+            );
         }
         extra.insert(
             "files".into(),
