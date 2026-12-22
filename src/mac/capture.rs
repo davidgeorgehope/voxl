@@ -149,7 +149,14 @@ impl Capturer {
         let debug = std::env::var("VOXL_DEBUG_DAMAGE").is_ok();
         let inc = incoming.clone();
         let (w, h) = (width, height);
+        let want_audio = super::audio::is_enabled();
         let on_frame = move |sb: CMSampleBufferRef, ty: OutputType| unsafe {
+            if ty == OutputType::Audio {
+                if CMSampleBufferIsValid(sb) {
+                    super::audio::on_sample_buffer(sb);
+                }
+                return;
+            }
             if ty != OutputType::Screen || !CMSampleBufferIsValid(sb) {
                 return;
             }
@@ -203,10 +210,16 @@ impl Capturer {
             }
             let _ = write(&wake_w, &[1u8]);
         };
+        let opt_outputs: &[OutputType] = if want_audio {
+            &[OutputType::Audio]
+        } else {
+            &[]
+        };
         let stream = stream::start(
             display,
             "capture",
             &[OutputType::Screen],
+            opt_outputs,
             |cfg| unsafe {
                 cfg.setWidth(width as usize);
                 cfg.setHeight(height as usize);
@@ -224,6 +237,13 @@ impl Capturer {
                 cfg.setShowsCursor(!super::desktop::cursor_readable());
                 cfg.setCaptureResolution(SCCaptureResolutionType::Best);
                 cfg.setQueueDepth(6);
+                if want_audio {
+                    cfg.setCapturesAudio(true);
+                    cfg.setSampleRate(crate::hub::AUDIO_RATE as isize);
+                    cfg.setChannelCount(crate::hub::AUDIO_CHANNELS as isize);
+                    // voxl plays no audio itself, but a viewer on this Mac would loop.
+                    cfg.setExcludesCurrentProcessAudio(true);
+                }
             },
             on_frame,
         )?;

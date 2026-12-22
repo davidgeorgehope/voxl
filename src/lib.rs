@@ -225,6 +225,14 @@ async fn serve(a: HashMap<String, String>) {
     #[cfg(windows)]
     let default_scale = win::dpi_scale();
     let resize_scale = range_max(a.get("resize-scale"), default_scale);
+    if audio_on {
+        let dev = a
+            .get("audio-device-name")
+            .cloned()
+            .unwrap_or_else(|| "output.monitor".into());
+        let br = range_max(a.get("audio-bitrate"), 128000.0) as i32;
+        audio::spawn(dev, br, hub.clone());
+    }
     *hub.window_video_cfg.lock() = Some(vcfg.clone());
     if let Err(e) = video::spawn(vcfg, hub.clone(), screen) {
         log::error!("video init failed: {e}");
@@ -262,14 +270,6 @@ async fn serve(a: HashMap<String, String>) {
     match input::spawn(display.clone(), clipboard, px_per_notch) {
         Ok(tx) => *hub.input.lock() = Some(tx),
         Err(e) => log::error!("input init failed: {e}"),
-    }
-    if audio_on {
-        let dev = a
-            .get("audio-device-name")
-            .cloned()
-            .unwrap_or_else(|| "output.monitor".into());
-        let br = range_max(a.get("audio-bitrate"), 128000.0) as i32;
-        audio::spawn(dev, br, hub.clone());
     }
 
     // --file-transfers=upload,download (as in selkies); "none" turns both off.
@@ -324,6 +324,11 @@ async fn serve(a: HashMap<String, String>) {
         let mut extra = hub.hello_extra.lock();
         extra.insert("os".into(), std::env::consts::OS.into());
         extra.insert("audio".into(), audio_on.into());
+        if audio_on {
+            extra.insert("audioCodec".into(), hub::AUDIO_CODEC.into());
+            extra.insert("audioRate".into(), hub::AUDIO_RATE.into());
+            extra.insert("audioChannels".into(), hub::AUDIO_CHANNELS.into());
+        }
         extra.insert("mic".into(), mic.is_some().into());
         if read_only {
             extra.insert("readOnly".into(), true.into());

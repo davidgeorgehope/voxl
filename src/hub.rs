@@ -3,13 +3,36 @@
 use bytes::Bytes;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
+/// Binary frame tag for server -> client Opus audio packets (does not collide with
+/// 0x01 video, 0x03 cursor, or 0x04 clipboard image).
+pub const AUDIO_TAG: u8 = 0x02;
+pub const AUDIO_RATE: u32 = 48000;
+pub const AUDIO_CHANNELS: u16 = 2;
+pub const AUDIO_CODEC: &str = "opus";
+/// Max queued audio packets per client (~100 ms at 10 ms/packet) before dropping so
+/// slow audio clients never stall video or grow the outbound queue unboundedly.
+pub const MAX_AUDIO_QUEUED: usize = 10;
+
+/// Frames an encoded Opus payload with the 1-byte audio tag (`0x02`).
+pub fn build_audio_packet(payload: &[u8]) -> Option<Bytes> {
+    if payload.is_empty() {
+        return None;
+    }
+    let mut m = Vec::with_capacity(payload.len() + 1);
+    m.push(AUDIO_TAG);
+    m.extend_from_slice(payload);
+    Some(Bytes::from(m))
+}
+
 pub enum Out {
     Bin(Bytes),
+    /// Bounded-backpressure audio frame; decrements `Client::audio_queued` when sent.
+    Audio(Bytes),
     Text(String),
 }
 
@@ -59,6 +82,7 @@ pub struct Client {
     pub tx: mpsc::UnboundedSender<Out>,
     pub video: AtomicBool,
     pub audio: AtomicBool,
+    pub audio_queued: AtomicUsize,
     pub inflight: Mutex<VecDeque<Inflight>>,
     /// Smoothed min RTT (ms), from pings.
     pub min_rtt_ms: AtomicU32,
@@ -98,6 +122,52 @@ impl Client {
 
     pub fn send(&self, m: Out) {
         let _ = self.tx.send(m);
+    }
+
+    /// Enqueues an audio frame if the client opted in and has fewer than
+    /// `MAX_AUDIO_QUEUED` audio packets pending. Returns `true` if queued.
+    pub fn send_audio(&self, payload: Bytes) -> bool {
+        if !self.audio.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut cur = self.audio_queued.load(Ordering::Relaxed);
+        let reserved = loop {
+            if cur >= MAX_AUDIO_QUEUED {
+                break false;
+            }
+            match self.audio_queued.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break true,
+                Err(next) => cur = next,
+            }
+        };
+        if !reserved {
+            return false;
+        }
+        if self.tx.send(Out::Audio(payload)).is_err() {
+            self.on_audio_dequeued();
+            return false;
+        }
+        true
+    }
+
+    pub fn on_audio_dequeued(&self) {
+        let mut cur = self.audio_queued.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.audio_queued.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
     }
 
     pub fn on_ack(&self, id: u32) {
@@ -362,6 +432,7 @@ impl Hub {
             tx,
             video: AtomicBool::new(false),
             audio: AtomicBool::new(false),
+            audio_queued: AtomicUsize::new(0),
             inflight: Mutex::new(VecDeque::new()),
             min_rtt_ms: AtomicU32::new(0),
             delivered: Mutex::new(RateEst {
@@ -443,5 +514,75 @@ impl Hub {
         for c in self.clients.lock().iter() {
             c.send(m());
         }
+    }
+
+    pub fn any_audio_client(&self) -> bool {
+        self.clients
+            .lock()
+            .iter()
+            .any(|c| c.audio.load(Ordering::Relaxed))
+    }
+
+    /// Sends an already-tagged audio packet to every opted-in client with bounded
+    /// backpressure. Returns the number of clients that accepted it.
+    pub fn broadcast_audio(&self, packet: Bytes) -> usize {
+        let mut sent = 0;
+        for c in self.clients.lock().iter() {
+            if c.send_audio(packet.clone()) {
+                sent += 1;
+            }
+        }
+        sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_packet_framing_and_tag() {
+        assert!(build_audio_packet(&[]).is_none());
+        let pkt = build_audio_packet(&[0xaa, 0xbb, 0xcc]).unwrap();
+        assert_eq!(pkt.as_ref(), &[AUDIO_TAG, 0xaa, 0xbb, 0xcc]);
+        assert_eq!(AUDIO_TAG, 0x02);
+    }
+
+    #[test]
+    fn audio_broadcast_routes_only_to_opted_in_clients() {
+        let hub = Hub::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let c1 = hub.add_client(tx1);
+        let _c2 = hub.add_client(tx2);
+        assert!(!hub.any_audio_client());
+        c1.audio.store(true, Ordering::Relaxed);
+        assert!(hub.any_audio_client());
+
+        let pkt = build_audio_packet(&[1, 2, 3]).unwrap();
+        assert_eq!(hub.broadcast_audio(pkt.clone()), 1);
+        assert!(matches!(rx1.try_recv(), Ok(Out::Audio(b)) if b == pkt));
+        assert!(rx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn audio_backpressure_caps_queue_and_recovers() {
+        let hub = Hub::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let c = hub.add_client(tx);
+        c.audio.store(true, Ordering::Relaxed);
+        let pkt = build_audio_packet(&[9, 8]).unwrap();
+        for _ in 0..MAX_AUDIO_QUEUED {
+            assert!(c.send_audio(pkt.clone()));
+        }
+        // Next packet must drop rather than grow the queue unboundedly.
+        assert!(!c.send_audio(pkt.clone()));
+        assert_eq!(c.audio_queued.load(Ordering::Relaxed), MAX_AUDIO_QUEUED);
+
+        // Draining one frees one slot.
+        assert!(matches!(rx.try_recv(), Ok(Out::Audio(_))));
+        c.on_audio_dequeued();
+        assert_eq!(c.audio_queued.load(Ordering::Relaxed), MAX_AUDIO_QUEUED - 1);
+        assert!(c.send_audio(pkt));
     }
 }
