@@ -58,7 +58,10 @@ pub fn decode(payload: &str) -> Option<String> {
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload))
         .ok()?;
     let text = match std::str::from_utf8(&bytes) {
-        Ok(t) => t.chars().filter(|c| *c != '\r' && *c != '\n').collect::<String>(),
+        Ok(t) => t
+            .chars()
+            .filter(|c| *c != '\r' && *c != '\n')
+            .collect::<String>(),
         Err(_) => {
             zeroize(&mut bytes);
             return None;
