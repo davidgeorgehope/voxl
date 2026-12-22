@@ -298,25 +298,47 @@ async fn serve(a: HashMap<String, String>) {
         max_upload_bytes: (range_max(a.get("max-upload-mb"), 0.0) * 1048576.0) as u64,
     });
     log::info!("file transfer: {transfers} under {}", files.root.display());
-    // --microphone-enabled (as in selkies): browser microphone -> a FIFO that a
-    // PulseAudio module-pipe-source reads as the VM's microphone, or on macOS an
-    // output device that loops back to an input (BlackHole and the like).
+    // --microphone-enabled / --mic-device / --microphone-device: client microphone ->
+    // a FIFO on Linux (PulseAudio module-pipe-source), or on macOS/Windows a virtual
+    // loopback output device (BlackHole, VB-Cable, etc.). On macOS, auto-detect a
+    // loopback device unless --microphone-enabled=false or --read-only; never fail
+    // server startup if no virtual audio device is installed.
+    let mic_device_arg = a
+        .get("mic-device")
+        .or_else(|| a.get("microphone-device"))
+        .map(|s| s.as_str());
     #[cfg(target_os = "linux")]
-    let mic_sink = Some(
-        a.get("microphone-fifo")
-            .cloned()
-            .unwrap_or_else(|| "/tmp/voxl-mic.fifo".into()),
+    let (mic_sink, mic_device_name): (Option<String>, Option<String>) = (
+        truthy(a.get("microphone-enabled"), false).then(|| {
+            a.get("microphone-fifo")
+                .cloned()
+                .unwrap_or_else(|| "/tmp/voxl-mic.fifo".into())
+        }),
+        None,
     );
     #[cfg(target_os = "macos")]
-    let mic_sink = truthy(a.get("microphone-enabled"), false)
-        .then(|| mac::mic::find_device(a.get("microphone-device").map(|s| s.as_str())))
-        .flatten();
+    let (mic_sink, mic_device_name): (Option<String>, Option<String>) = {
+        let explicitly_off = a
+            .get("microphone-enabled")
+            .is_some_and(|v| !truthy(Some(v), false));
+        if !read_only && !explicitly_off {
+            match mac::mic::find_device(mic_device_arg) {
+                Some((name, uid)) => (Some(uid), Some(name)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        }
+    };
     // Windows: a virtual audio cable's playback side (VB-CABLE and the like).
     #[cfg(windows)]
-    let mic_sink = truthy(a.get("microphone-enabled"), false)
-        .then(|| win::mic::find_device(a.get("microphone-device").map(|s| s.as_str())))
-        .flatten();
-    let mic = truthy(a.get("microphone-enabled"), false)
+    let (mic_sink, mic_device_name): (Option<String>, Option<String>) = (
+        (!read_only && (truthy(a.get("microphone-enabled"), false) || mic_device_arg.is_some()))
+            .then(|| win::mic::find_device(mic_device_arg))
+            .flatten(),
+        mic_device_arg.map(|s| s.to_string()),
+    );
+    let mic = (!read_only)
         .then_some(())
         .and(mic_sink)
         .map(|sink| mic::spawn(sink, hub.clone()));
@@ -329,7 +351,16 @@ async fn serve(a: HashMap<String, String>) {
             extra.insert("audioRate".into(), hub::AUDIO_RATE.into());
             extra.insert("audioChannels".into(), hub::AUDIO_CHANNELS.into());
         }
-        extra.insert("mic".into(), mic.is_some().into());
+        let mic_on = !read_only && mic.is_some();
+        extra.insert("mic".into(), mic_on.into());
+        if mic_on {
+            extra.insert("micCodec".into(), mic::MIC_CODEC.into());
+            extra.insert("micRate".into(), mic::RATE.into());
+            extra.insert("micChannels".into(), mic::MIC_CHANNELS.into());
+            if let Some(dev_name) = &mic_device_name {
+                extra.insert("micDevice".into(), dev_name.clone().into());
+            }
+        }
         if read_only {
             extra.insert("readOnly".into(), true.into());
         }

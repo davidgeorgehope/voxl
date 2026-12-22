@@ -271,6 +271,12 @@ async fn handle_socket(socket: WebSocket, s: AppState) {
                     )));
                 }
             }
+            // 0x03: microphone Opus packet with 2-byte big-endian sequence number.
+            Message::Binary(b) if b.first() == Some(&crate::mic::MIC_FRAME_TAG) => {
+                if let (Some(tx), Some((seq, _))) = (&s.mic, crate::mic::decode_mic_frame(&b)) {
+                    let _ = tx.send(crate::mic::MicMsg::OpusSeq(client.id, seq, b.slice(3..)));
+                }
+            }
             // 0x12: microphone Opus packet, 0x13: microphone PCM (s16le mono 48 kHz).
             Message::Binary(b) if matches!(b.first(), Some(0x12 | 0x13)) && b.len() > 1 => {
                 if let Some(tx) = &s.mic {
@@ -391,13 +397,15 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
             s.hub.wake();
         }
         "au" => c.audio.store(rest == "1" && s.audio, Ordering::Relaxed),
-        "mi" => {
-            if let Some(tx) = &s.mic {
-                let _ = tx.send(if rest == "1" {
-                    crate::mic::MicMsg::Start(c.id)
-                } else {
-                    crate::mic::MicMsg::Stop(c.id)
-                });
+        "mi" | "mc" => {
+            if let Some(on) = crate::mic::parse_mic_command(cmd, rest) {
+                if let Some(tx) = &s.mic {
+                    let _ = tx.send(if on {
+                        crate::mic::MicMsg::Start(c.id)
+                    } else {
+                        crate::mic::MicMsg::Stop(c.id)
+                    });
+                }
             }
         }
         // sz,w,h: the desktop size this client's window wants (dynamic resolution).
@@ -637,6 +645,45 @@ mod tests {
         assert!(input >= 9, "{input} input events");
         assert_eq!(mic, 1);
         assert!(resized);
+    }
+
+    #[test]
+    fn mc_command_starts_stops_mic_and_rejects_read_only() {
+        let drive_mc = |read_only: bool| -> Vec<bool> {
+            let hub = Hub::new();
+            let (mic_tx, mic_rx) = std::sync::mpsc::channel();
+            let s = AppState {
+                hub: hub.clone(),
+                audio: false,
+                epoch: Instant::now(),
+                files: Arc::new(crate::files::Files {
+                    root: std::env::temp_dir(),
+                    upload: false,
+                    download: false,
+                    default_dir: String::new(),
+                    max_upload_bytes: 0,
+                }),
+                mic: Some(mic_tx),
+                resize: false,
+                read_only,
+                index: Bytes::new(),
+                favicon: Bytes::new(),
+                favicon_type: "image/x-icon",
+                recorder: crate::record::Recorder::new(hub.clone(), Duration::from_secs(1)),
+            };
+            let (tx, _rx) = mpsc::unbounded_channel();
+            let client = hub.add_client(tx);
+            let mut rtts = Default::default();
+            handle_text(&s, &client, "mc,1", &mut rtts);
+            handle_text(&s, &client, "mc,0", &mut rtts);
+            mic_rx
+                .try_iter()
+                .map(|m| matches!(m, crate::mic::MicMsg::Start(_)))
+                .collect()
+        };
+
+        assert!(drive_mc(true).is_empty(), "read-only viewer must not control mic");
+        assert_eq!(drive_mc(false), vec![true, false]);
     }
 
     /// Input events produced by sending `msgs` (read-only or not).
