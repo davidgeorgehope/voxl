@@ -18,6 +18,8 @@ pub mod mic;
 pub mod screen;
 pub mod stream;
 pub mod vdisplay;
+pub mod window_stream;
+pub mod windows;
 
 use ffi::*;
 use parking_lot::Mutex;
@@ -238,7 +240,7 @@ pub fn size_for(w: f64, h: f64) -> (u32, u32) {
     (((w * k).round() as u32) & !1, ((h * k).round() as u32) & !1)
 }
 
-fn native_scale(display: u32) -> f64 {
+pub fn native_scale(display: u32) -> f64 {
     unsafe {
         let m = CGDisplayCopyDisplayMode(display);
         if m.is_null() {
