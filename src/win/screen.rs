@@ -74,7 +74,13 @@ fn current(device: &[u16]) -> Option<(u32, u32)> {
     mode(device, ENUM_CURRENT_SETTINGS).map(|m| size(&m))
 }
 
-fn enumerate_modes(device: &[u16]) -> Result<(Vec<DEVMODEW>, (u32, u32), (u32, u32)), String> {
+struct EnumeratedModes {
+    modes: Vec<DEVMODEW>,
+    max: (u32, u32),
+    current: (u32, u32),
+}
+
+fn enumerate_modes(device: &[u16]) -> Result<EnumeratedModes, String> {
     let cur = mode(device, ENUM_CURRENT_SETTINGS).ok_or("no current display mode")?;
     let mut modes: Vec<DEVMODEW> = Vec::new();
     let mut i = 0;
@@ -96,33 +102,38 @@ fn enumerate_modes(device: &[u16]) -> Result<(Vec<DEVMODEW>, (u32, u32), (u32, u
         modes.push(m);
     }
     modes.sort_by_key(|m| m.dmPelsWidth as u64 * m.dmPelsHeight as u64);
-    let cur_size = size(&cur);
-    let max = modes.last().map(size).unwrap_or(cur_size);
-    Ok((modes, max, cur_size))
+    let current = size(&cur);
+    let max = modes.last().map(size).unwrap_or(current);
+    Ok(EnumeratedModes {
+        modes,
+        max,
+        current,
+    })
 }
 
 impl Screen {
     pub fn open(_display: Option<&str>) -> Result<Self, String> {
         let out = super::output().ok_or("no display")?;
         let device = out.device_name();
-        let (modes, max, cur_size) = enumerate_modes(&device)?;
-        if modes.len() < 2 {
+        let enumerated = enumerate_modes(&device)?;
+        if enumerated.modes.len() < 2 {
             return Err("the display offers no other modes".into());
         }
-        *SIZES.lock() = modes.iter().map(size).collect();
+        *SIZES.lock() = enumerated.modes.iter().map(size).collect();
         log::info!(
             "display modes: {}",
-            modes
+            enumerated
+                .modes
                 .iter()
                 .map(|m| format!("{}x{}", m.dmPelsWidth, m.dmPelsHeight))
                 .collect::<Vec<_>>()
                 .join(", ")
         );
         Ok(Screen {
-            current: cur_size,
+            current: enumerated.current,
             device,
-            modes,
-            max,
+            modes: enumerated.modes,
+            max: enumerated.max,
         })
     }
 
@@ -131,17 +142,17 @@ impl Screen {
     fn refresh(&mut self) -> Result<(), String> {
         let out = super::output().ok_or("no display")?;
         let device = out.device_name();
-        let (modes, max, cur_size) = enumerate_modes(&device)?;
-        *SIZES.lock() = modes.iter().map(size).collect();
+        let enumerated = enumerate_modes(&device)?;
+        *SIZES.lock() = enumerated.modes.iter().map(size).collect();
         self.device = device;
-        self.modes = modes;
-        self.max = max;
-        self.current = cur_size;
+        self.modes = enumerated.modes;
+        self.max = enumerated.max;
+        self.current = enumerated.current;
         log::info!(
             "refreshed display modes ({} modes, current {}x{})",
             self.modes.len(),
-            cur_size.0,
-            cur_size.1
+            self.current.0,
+            self.current.1
         );
         Ok(())
     }
