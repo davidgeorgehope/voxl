@@ -100,7 +100,7 @@ impl Screen {
         fit(w, h, self.max)
     }
 
-    pub fn resize(&mut self, w: u32, h: u32) -> Result<(), String> {
+    pub fn resize(&mut self, w: u32, h: u32) -> Result<bool, String> {
         let (w, h) = self.fit(w, h);
         let geometry = self
             .conn
@@ -110,7 +110,7 @@ impl Screen {
             .map_err(err)?;
         self.current = (u32::from(geometry.width), u32::from(geometry.height));
         if (w, h) == self.current {
-            return Ok(());
+            return Ok(false);
         }
         let c = &self.conn;
         let res = c
@@ -194,7 +194,7 @@ impl Screen {
         c.flush().map_err(err)?;
         self.current = (w, h);
         log::info!("desktop resized to {w}x{h}");
-        Ok(())
+        Ok(true)
     }
 }
 

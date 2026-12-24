@@ -76,6 +76,7 @@ pub fn spawn(
         *hub.resize_max.lock() = Some(s.max());
     }
     let mut p = build(&cfg, &hub)?;
+    let mut resize_guard = ResizeGuard::default();
     std::thread::Builder::new()
         .name("capture".into())
         .spawn(move || loop {
@@ -85,7 +86,15 @@ pub fn spawn(
                 ret_rx,
                 encode,
             } = p;
-            if let Err(e) = capture_loop(&mut cap, cfg.clone(), hub.clone(), job_tx, ret_rx) {
+            if let Err(e) = capture_loop(
+                &mut cap,
+                cfg.clone(),
+                hub.clone(),
+                job_tx,
+                ret_rx,
+                &mut screen,
+                &mut resize_guard,
+            ) {
                 #[cfg(target_os = "linux")]
                 let resized = cap.geometry_changed();
                 #[cfg(not(target_os = "linux"))]
@@ -105,17 +114,12 @@ pub fn spawn(
             if let Some(request) = display_request {
                 // A resize for the old monitor must not be applied to the new one.
                 hub.resize_req.lock().take();
+                resize_guard.note_success();
                 p = switch_display(request, &cfg, &hub, &mut screen).unwrap_or_else(|e| {
                     log::error!("display switch failed: {e}");
                     std::process::exit(1);
                 });
                 continue;
-            }
-            let req = hub.resize_req.lock().take();
-            if let (Some(s), Some((w, h))) = (screen.as_mut(), req) {
-                if let Err(e) = s.resize(w, h) {
-                    log::warn!("resize to {w}x{h} failed: {e}");
-                }
             }
             p = match build_after_change(&cfg, &hub) {
                 Ok(p) => p,
@@ -553,12 +557,83 @@ fn note_changes(cap: &mut Capturer, hub: &Hub) {
     }
 }
 
+/// Tracks a recently failed resize target so repeated requests for an unsupported or
+/// failing resolution back off instead of looping.
+#[derive(Default)]
+struct ResizeGuard {
+    failed: Option<((u32, u32), Instant, Duration)>,
+}
+
+impl ResizeGuard {
+    const BASE_BACKOFF: Duration = Duration::from_secs(5);
+    const MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+    fn allow(&self, target: (u32, u32), now: Instant) -> bool {
+        match self.failed {
+            Some((prev, at, backoff)) if prev == target => now.duration_since(at) >= backoff,
+            _ => true,
+        }
+    }
+
+    fn note_failure(&mut self, target: (u32, u32), now: Instant) {
+        let next = match self.failed {
+            Some((prev, _, backoff)) if prev == target => {
+                backoff.saturating_mul(2).min(Self::MAX_BACKOFF)
+            }
+            _ => Self::BASE_BACKOFF,
+        };
+        self.failed = Some((target, now, next));
+    }
+
+    fn note_success(&mut self) {
+        self.failed = None;
+    }
+}
+
+/// Applies a pending resize request without tearing down capture unless the display
+/// mode actually changes. Returns `true` only when capture must be rebuilt.
+fn apply_resize<F>(
+    req: (u32, u32),
+    current: (u32, u32),
+    guard: &mut ResizeGuard,
+    now: Instant,
+    do_resize: F,
+) -> bool
+where
+    F: FnOnce(u32, u32) -> Result<bool, String>,
+{
+    if req == current {
+        guard.note_success();
+        return false;
+    }
+    if !guard.allow(req, now) {
+        return false;
+    }
+    match do_resize(req.0, req.1) {
+        Ok(true) => {
+            guard.note_success();
+            true
+        }
+        Ok(false) => {
+            guard.note_success();
+            false
+        }
+        Err(e) => {
+            guard.note_failure(req, now);
+            log::warn!("resize to {}x{} failed: {e}", req.0, req.1);
+            false
+        }
+    }
+}
+
 fn capture_loop(
     cap: &mut Capturer,
     cfg: VideoConfig,
     hub: Arc<Hub>,
     job_tx: mpsc::SyncSender<Job>,
     ret_rx: mpsc::Receiver<(usize, Box<I420>)>,
+    screen: &mut Option<crate::screen::Screen>,
+    resize_guard: &mut ResizeGuard,
 ) -> Result<(), String> {
     let (w, h) = (cap.width as usize, cap.height as usize);
     let mut pool: Vec<Option<Box<I420>>> = vec![
@@ -586,7 +661,25 @@ fn capture_loop(
         if hub.display_req.lock().is_some() {
             return Ok(());
         }
-        if hub.resize_req.lock().is_some() || cap.needs_rebuild() {
+        if let Some(req) = hub.resize_req.lock().take() {
+            let changed = apply_resize(
+                req,
+                (cap.width, cap.height),
+                resize_guard,
+                Instant::now(),
+                |rw, rh| match screen.as_mut() {
+                    Some(s) => s.resize(rw, rh),
+                    None => Ok(false),
+                },
+            );
+            if let Some(s) = screen.as_ref() {
+                *hub.resize_max.lock() = Some(s.max());
+            }
+            if changed {
+                return Ok(());
+            }
+        }
+        if cap.needs_rebuild() {
             return Ok(());
         }
         cap.pump()?;
@@ -1663,5 +1756,75 @@ mod tests {
             after <= during / 2.0,
             "correction {after} after the paint-overs, {during} during the drag"
         );
+    }
+
+    #[test]
+    fn resize_noop_does_not_restart_capture() {
+        let mut guard = ResizeGuard::default();
+        let now = Instant::now();
+        let mut called = false;
+        let changed = apply_resize((1920, 1080), (1920, 1080), &mut guard, now, |_, _| {
+            called = true;
+            Ok(true)
+        });
+        assert!(!changed);
+        assert!(!called);
+
+        let changed = apply_resize((1600, 900), (1920, 1080), &mut guard, now, |_, _| {
+            called = true;
+            Ok(false)
+        });
+        assert!(!changed);
+        assert!(called);
+    }
+
+    #[test]
+    fn resize_failure_does_not_restart_and_suppresses_retries() {
+        let mut guard = ResizeGuard::default();
+        let t0 = Instant::now();
+        let mut attempts = 0;
+
+        let changed = apply_resize((1600, 900), (1920, 1080), &mut guard, t0, |_, _| {
+            attempts += 1;
+            Err("ChangeDisplaySettingsEx: -1".into())
+        });
+        assert!(!changed);
+        assert_eq!(attempts, 1);
+
+        // Immediate retries of the same failing target are suppressed without restarting.
+        let t_retry = t0 + Duration::from_secs(1);
+        let changed = apply_resize((1600, 900), (1920, 1080), &mut guard, t_retry, |_, _| {
+            attempts += 1;
+            Err("ChangeDisplaySettingsEx: -1".into())
+        });
+        assert!(!changed);
+        assert_eq!(attempts, 1);
+
+        // After the base backoff, a retry is allowed and backs off further if it still fails.
+        let t1 = t0 + ResizeGuard::BASE_BACKOFF;
+        let changed = apply_resize((1600, 900), (1920, 1080), &mut guard, t1, |_, _| {
+            attempts += 1;
+            Err("ChangeDisplaySettingsEx: -1".into())
+        });
+        assert!(!changed);
+        assert_eq!(attempts, 2);
+
+        // Now suppressed for 2x BASE_BACKOFF.
+        let t2 = t1 + ResizeGuard::BASE_BACKOFF;
+        let changed = apply_resize((1600, 900), (1920, 1080), &mut guard, t2, |_, _| {
+            attempts += 1;
+            Ok(true)
+        });
+        assert!(!changed);
+        assert_eq!(attempts, 2);
+
+        // A different target size is not blocked by the previous target's failure.
+        let t3 = t1 + Duration::from_secs(1);
+        let changed = apply_resize((1280, 720), (1920, 1080), &mut guard, t3, |_, _| {
+            attempts += 1;
+            Ok(true)
+        });
+        assert!(changed);
+        assert_eq!(attempts, 3);
     }
 }
