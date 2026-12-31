@@ -442,8 +442,7 @@ fn handle_text(s: &AppState, c: &Arc<Client>, t: &str, rtts: &mut std::collectio
             // thread takes resize_req then resize_max, so holding resize_max across
             // the resize_req lock here is an ABBA deadlock (wedges the whole server).
             let max = *s.hub.resize_max.lock();
-            if let (Some(w), Some(h), Some(max)) = (num::<u32>(&mut it), num::<u32>(&mut it), max)
-            {
+            if let (Some(w), Some(h), Some(max)) = (num::<u32>(&mut it), num::<u32>(&mut it), max) {
                 let want = crate::screen::fit(w, h, max);
                 let current = (
                     s.hub.width.load(Ordering::Relaxed),
