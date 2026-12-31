@@ -661,7 +661,11 @@ fn capture_loop(
         if hub.display_req.lock().is_some() {
             return Ok(());
         }
-        if let Some(req) = hub.resize_req.lock().take() {
+        // Take the request and release the lock before doing anything that locks
+        // resize_max: holding resize_req here while the viewer task holds resize_max
+        // and asks for resize_req is an ABBA deadlock.
+        let req = hub.resize_req.lock().take();
+        if let Some(req) = req {
             let changed = apply_resize(
                 req,
                 (cap.width, cap.height),
